@@ -17,8 +17,10 @@ Built for the "I'm in the patch panel cabinet and can't see the screen" problem.
   uv run netwatch.py --discover-only        # just print the inventory and exit
 
 The live display needs `rich`, so a bare `python3 netwatch.py` now requires it on the
-path (`pip install rich`); zeroconf stays optional and defensively imported, costing
-only mDNS service browsing. Run it through `uv` and neither is your problem.
+path (`pip install rich`). zeroconf stays optional and defensively imported, but it is
+now the *only* source of multicast names — reverse DNS asks the resolver directly rather
+than going through mDNSResponder — so without it, devices that announce themselves only
+over mDNS show as bare addresses. Run it through `uv` and neither is your problem.
 
 Optional: brew install fping fzf
   fping = one process for all probes (lighter, and no per-host process churn)
@@ -34,13 +36,14 @@ import asyncio
 import ipaddress
 import json
 import os
+import random
 import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
-import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -187,34 +190,180 @@ def arp_table() -> dict[str, str]:
     return out
 
 
-def reverse_names(ips: list[str], timeout: float = 1.5) -> dict[str, str]:
-    """Reverse DNS. On macOS this also hits mDNSResponder, so .local names appear.
+def nameserver() -> str | None:
+    """First IPv4 resolver in /etc/resolv.conf, or None.
 
-    socket.setdefaulttimeout() does NOT bound gethostbyaddr() — it goes through the
-    platform resolver, where an address with no PTR record blocks for ~30s on macOS.
-    So run each lookup on a daemon thread and stop waiting at a real deadline;
-    stragglers are abandoned and die with the process. A resolvable address on the
-    LAN answers in ~30ms, so anything still outstanding is a lost cause anyway.
+    Only the first: there is no failover path here, and pretending otherwise would be a
+    list nobody iterates. A LAN whose primary resolver is down has bigger problems than
+    host names.
     """
-    out: dict[str, str] = {}
-    lock = threading.Lock()
+    try:
+        text = Path("/etc/resolv.conf").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        parts = line.split()
+        # Must parse as a literal address: resolv.conf permits only addresses here, but a
+        # hostname in the file would make sendto() do a blocking forward lookup and raise.
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            try:
+                return str(ipaddress.IPv4Address(parts[1]))
+            except ValueError:
+                continue
+    return None
 
-    def one(ip: str) -> None:
+
+def arpa(ip: str) -> str:
+    """`192.168.1.42` -> `42.1.168.192.in-addr.arpa`, the name a PTR query asks about."""
+    return ".".join(ip.split(".")[::-1]) + ".in-addr.arpa"
+
+
+def dns_name(msg: bytes, off: int) -> tuple[str, int]:
+    """Decode a DNS name at `off`, following compression pointers.
+
+    Returns the name and the offset just past the name *as encoded here* — which for a
+    compressed name is past the 2-byte pointer, not past wherever it pointed.
+    """
+    labels: list[str] = []
+    total = 0
+    end: int | None = None
+    for _ in range(64):  # bounded: a crafted reply can point at itself forever
+        n = msg[off]
+        if n & 0xC0 == 0xC0:
+            if end is None:
+                end = off + 2
+            off = struct.unpack_from("!H", msg, off)[0] & 0x3FFF
+            continue
+        off += 1
+        if n == 0:
+            return ".".join(labels), end if end is not None else off
+        total += n + 1
+        if total > 255:  # the protocol's own limit; this string reaches say(1) and the CSV
+            raise ValueError("name too long")
+        labels.append(msg[off:off + n].decode("ascii", "replace"))
+        off += n
+    raise ValueError("compression pointer loop")
+
+
+def parse_ptr_reply(msg: bytes) -> tuple[int, str, str | None]:
+    """(transaction id, question name, first PTR name) from a DNS reply.
+
+    The question name comes back so the caller can check the answer is to the question it
+    asked. Name is None for NXDOMAIN, a refusal, or a reply carrying no PTR record.
+    """
+    txid, flags, qdcount, ancount = struct.unpack_from("!HHHH", msg, 0)
+    if not flags & 0x8000:  # QR clear: this is somebody's query, not our answer
+        raise ValueError("not a response")
+    off, qname = 12, ""
+    for i in range(qdcount):
+        name, off = dns_name(msg, off)
+        if i == 0:
+            qname = name
+        off += 4  # QTYPE + QCLASS
+    if flags & 0x000F:  # RCODE: NXDOMAIN, REFUSED, SERVFAIL — answered, but with nothing
+        return txid, qname, None
+    for _ in range(ancount):
+        _, off = dns_name(msg, off)
+        rtype, _cls, _ttl, rdlen = struct.unpack_from("!HHIH", msg, off)
+        off += 10
+        if rtype == 12:  # PTR
+            return txid, qname, dns_name(msg, off)[0]
+        off += rdlen
+    return txid, qname, None
+
+
+def reverse_names(ips: list[str], timeout: float = 1.5) -> dict[str, str]:
+    """Reverse DNS, by unicast PTR query straight to the configured resolver.
+
+    Not `gethostbyaddr`: on macOS that goes through mDNSResponder, which races the
+    router's unicast PTR against multicast DNS and returns whichever answers first. The
+    same address then resolves to `nas.fritz.box` on one run and
+    `afa420ee3d85494e914bc545a619d5df.local` on the next, and whichever won gets frozen
+    into the name cache. Asking the resolver directly makes the answer deterministic.
+
+    Multicast names are not lost by this — `zeroconf_names()` collects them deliberately,
+    where `discover()` can rank them *below* PTR instead of coin-flipping.
+
+    One socket, all queries in flight at once, correlated by transaction id. A stray or
+    malformed packet is ignored rather than fatal, and still-unanswered queries are sent
+    once more at the half-way mark before the deadline gives up on them.
+
+    Transaction ids are random and distinct, never sequential: a sequential batch leaks
+    the whole range to anything on the LAN that observes one of them. Resolving more than
+    65536 addresses in a single call raises rather than reusing ids — a LAN that large is
+    not what this tool is for, and a silent collision would mislabel a host.
+    """
+    server = nameserver()
+    if not ips:
+        return {}
+    if not server:
+        # Silence here would cache every host as name-less and never retry. macOS writes
+        # this file from configd, so an empty one usually means a VPN or scoped-resolver
+        # setup where `scutil --dns` holds the real answer.
+        print("  no IPv4 nameserver in /etc/resolv.conf — skipping reverse DNS",
+              file=sys.stderr)
+        return {}
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # connect() rather than sendto(): the kernel then drops replies from any source
+        # other than the resolver, so spoofing needs the right address as well as a
+        # guessed id.
+        sock.connect((server, 53))
+
+        def ask(txid: int, ip: str) -> None:
+            qname = b"".join(bytes([len(lab)]) + lab.encode()
+                             for lab in arpa(ip).split(".")) + b"\0"
+            sock.send(struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)  # RD set
+                      + qname + struct.pack("!HH", 12, 1))              # QTYPE PTR, IN
+
+        # SystemRandom, not the default Mersenne Twister: these ids are the only thing
+        # besides the source address standing between a LAN neighbour and a forged name.
+        pending = dict(zip(random.SystemRandom().sample(range(1 << 16), len(ips)), ips))
         try:
-            name = socket.gethostbyaddr(ip)[0]
-        except Exception:
-            return
-        with lock:
-            out[ip] = name
+            for txid, ip in pending.items():
+                ask(txid, ip)
+        except OSError:  # network went away between the sweep and now
+            return {}
 
-    threads = [threading.Thread(target=one, args=(ip,), daemon=True) for ip in ips]
-    for t in threads:
-        t.start()
-    deadline = time.monotonic() + timeout
-    for t in threads:
-        t.join(max(0.0, deadline - time.monotonic()))
-    with lock:
-        return dict(out)
+        out: dict[str, str] = {}
+        start = time.monotonic()
+        deadline, retry_at = start + timeout, start + timeout / 2
+        while pending:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if retry_at is not None and now >= retry_at:
+                # A dropped query is not a missing name, but discover() caches a miss as
+                # [null, mac] and never asks again, so one lost UDP packet would leave a
+                # host nameless until --refresh-names. One retransmit is cheap insurance.
+                try:
+                    for txid, ip in pending.items():
+                        ask(txid, ip)
+                except OSError:
+                    break
+                retry_at = None
+            wake = deadline if retry_at is None else min(deadline, retry_at)
+            sock.settimeout(max(0.001, wake - time.monotonic()))
+            try:
+                # socket.timeout is a subclass of OSError, so it must be caught first:
+                # swap these two clauses and giving up becomes spinning to the deadline.
+                txid, qname, name = parse_ptr_reply(sock.recv(4096))
+            except socket.timeout:
+                continue  # may be the retransmit wake-up, not the deadline
+            except (OSError, ValueError, struct.error, IndexError):
+                continue
+            ip = pending.get(txid)
+            # The id alone is not enough: check the reply answers the question we asked,
+            # so a stray packet or a late one from a previous round cannot rename a host.
+            if ip is None or qname.lower() != arpa(ip):
+                continue
+            del pending[txid]
+            if name:
+                out[ip] = name.rstrip(".")
+        return out
+    finally:
+        sock.close()
 
 
 def zeroconf_names(seconds: float = 3.0) -> dict[str, str]:
@@ -222,7 +371,8 @@ def zeroconf_names(seconds: float = 3.0) -> dict[str, str]:
     try:
         from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
     except ImportError:
-        print("  (zeroconf not available — using reverse DNS names only)", file=sys.stderr)
+        print("  (zeroconf not available — PTR names only; mDNS-only devices stay unnamed)",
+              file=sys.stderr)
         return {}
 
     found: dict[str, str] = {}
@@ -691,7 +841,8 @@ def main() -> None:
                     help="window for merging simultaneous changes into one utterance")
     ap.add_argument("--voice", help="say(1) voice, e.g. Daniel")
     ap.add_argument("--no-speak", action="store_true")
-    ap.add_argument("--no-mdns", action="store_true", help="skip zeroconf browsing")
+    ap.add_argument("--no-mdns", action="store_true",
+                    help="skip zeroconf browsing (mDNS-only devices then stay unnamed)")
     ap.add_argument("--refresh-names", action="store_true",
                     help="re-resolve every name instead of trusting the cache")
     ap.add_argument("--log", help="append events to CSV (handy for labelling ports)")
