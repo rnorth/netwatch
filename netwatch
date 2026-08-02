@@ -1,0 +1,684 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "zeroconf>=0.132",
+# ]
+# ///
+"""
+netwatch — watch LAN hosts and announce link state changes out loud.
+
+Built for the "I'm in the patch panel cabinet and can't see the screen" problem.
+
+  chmod +x netwatch.py && ./netwatch.py     # uv resolves deps on first run
+  uv run netwatch.py nas ap- .20            # fuzzy-select a subset
+  uv run netwatch.py --pick                 # interactive picker (fzf if installed)
+  uv run netwatch.py --discover-only        # just print the inventory and exit
+
+Also runs under a bare `python3 netwatch.py` — zeroconf is imported defensively,
+so you lose mDNS service browsing and nothing else.
+
+Optional: brew install fping fzf
+  fping = one process for all probes (lighter, and no per-host process churn)
+  fzf   = nicer multi-select in --pick mode
+
+Config / cache: ~/.netwatch.json   {"aliases": {"192.168.1.42": "Loft AP"}}
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CONFIG = Path.home() / ".netwatch.json"
+IS_MAC = sys.platform == "darwin"
+HAS_FPING = shutil.which("fping") is not None
+
+# Both are display buffers, capped so an unattended overnight run doesn't grow forever.
+HISTORY_LEN = 64        # per-host sparkline; render shows the last 24
+EVENT_LOG_LEN = 64      # on-screen event log; render shows the last 8
+STALE_SPEECH = 10.0     # drop announcements older than this rather than read out old news
+
+# Best-effort vendor hints, for identifying the anonymous 192.168.1.87 in the rack.
+OUI = {}
+for _vendor, _prefixes in {
+    "Espressif": "24:0a:c4 30:ae:a4 34:94:54 40:91:51 48:3f:da 7c:df:a1 84:f3:eb "
+                 "8c:aa:b5 a4:cf:12 c4:4f:33 ec:fa:bc",
+    "Ubiquiti":  "04:18:d6 18:e8:29 24:5a:4c 68:d7:9a 74:83:c2 78:8a:20 9c:05:d6 "
+                 "b4:fb:e4 dc:9f:db e0:63:da f0:9f:c2 fc:ec:da",
+    "Raspberry Pi": "28:cd:c1 2c:cf:67 b8:27:eb d8:3a:dd dc:a6:32 e4:5f:01",
+    "Sonos":     "00:0e:58 34:7e:5c 48:a6:b8 5c:aa:fd 78:28:ca 94:9f:3e b8:e9:37",
+    "Amazon":    "0c:47:c9 44:65:0d 68:37:e9 74:c2:46 fc:65:de",
+    "Google":    "20:df:b9 3c:5a:b4 54:60:09 6c:ad:f8 f4:f5:d8",
+    "Apple":     "3c:15:c2 88:66:5a 90:dd:5d a4:83:e7 f0:18:98",
+    "Synology":  "00:11:32",
+    "TP-Link":   "50:c7:bf 60:32:b1 98:da:c4 ac:84:c6",
+    "Netgear":   "9c:3d:cf a0:40:a0 b0:39:56 c0:3f:0e",
+}.items():
+    for _p in _prefixes.split():
+        OUI[_p] = _vendor
+
+
+# ─────────────────────────────────────────────────────────────── model ──
+
+@dataclass
+class Host:
+    ip: str
+    name: str | None = None
+    mac: str | None = None
+    vendor: str | None = None
+    up: bool | None = None          # None = not yet established
+    ok_streak: int = 0
+    fail_streak: int = 0
+    last_change: float = 0.0
+    last_rtt: float | None = None
+    sent: int = 0
+    recv: int = 0
+    history: str = ""               # sparkline of recent probes
+
+    @property
+    def label(self) -> str:
+        return self.name or self.ip
+
+    @property
+    def spoken(self) -> str:
+        base = self.name or self.ip
+        if base == self.ip:
+            return "host " + " dot ".join(base.split(".")[-2:])
+        base = re.sub(r"\.local\.?$", "", base)
+        base = re.sub(r"[-_.]+", " ", base)
+        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", base).strip()
+
+
+# ───────────────────────────────────────────────────────────── discovery ──
+
+def local_subnet() -> ipaddress.IPv4Network:
+    """Best guess at the local /24."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))       # TEST-NET, never actually sent
+        ip = s.getsockname()[0]
+    finally:
+        s.close()
+    return ipaddress.ip_network(f"{ip}/24", strict=False)
+
+
+def sweep(net: ipaddress.IPv4Network, timeout_ms: int = 400) -> set[str]:
+    """Find live IPs. fping if available, otherwise a wide ping fan-out."""
+    if HAS_FPING:
+        p = subprocess.run(
+            ["fping", "-a", "-q", "-r", "1", "-t", str(timeout_ms), "-g", str(net)],
+            capture_output=True, text=True,
+        )
+        return {l.strip() for l in p.stdout.splitlines() if l.strip()}
+
+    found: set[str] = set()
+
+    def one(ip: str) -> str | None:
+        cmd = (["ping", "-c", "1", "-W", str(timeout_ms), "-t", "1", ip] if IS_MAC
+               else ["ping", "-c", "1", "-W", "1", "-n", ip])
+        try:
+            r = subprocess.run(cmd, capture_output=True)
+        except FileNotFoundError:
+            return None
+        return ip if r.returncode == 0 else None
+
+    with ThreadPoolExecutor(max_workers=128) as pool:
+        for res in pool.map(one, [str(h) for h in net.hosts()]):
+            if res:
+                found.add(res)
+    return found
+
+
+def arp_table() -> dict[str, str]:
+    """ip -> mac, from the local ARP cache."""
+    out: dict[str, str] = {}
+    cmd = ["arp", "-an"] if IS_MAC else ["ip", "neigh"]
+    try:
+        text = subprocess.run(cmd, capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return out
+    for line in text.splitlines():
+        ip = re.search(r"(\d+\.\d+\.\d+\.\d+)", line)
+        mac = re.search(r"([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})", line)
+        if ip and mac:
+            parts = [f"{int(o, 16):02x}" for o in mac.group(1).split(":")]
+            out[ip.group(1)] = ":".join(parts)
+    return out
+
+
+def reverse_names(ips: list[str], timeout: float = 1.5) -> dict[str, str]:
+    """Reverse DNS. On macOS this also hits mDNSResponder, so .local names appear.
+
+    socket.setdefaulttimeout() does NOT bound gethostbyaddr() — it goes through the
+    platform resolver, where an address with no PTR record blocks for ~30s on macOS.
+    So run each lookup on a daemon thread and stop waiting at a real deadline;
+    stragglers are abandoned and die with the process. A resolvable address on the
+    LAN answers in ~30ms, so anything still outstanding is a lost cause anyway.
+    """
+    out: dict[str, str] = {}
+    lock = threading.Lock()
+
+    def one(ip: str) -> None:
+        try:
+            name = socket.gethostbyaddr(ip)[0]
+        except Exception:
+            return
+        with lock:
+            out[ip] = name
+
+    threads = [threading.Thread(target=one, args=(ip,), daemon=True) for ip in ips]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + timeout
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    with lock:
+        return dict(out)
+
+
+def zeroconf_names(seconds: float = 3.0) -> dict[str, str]:
+    """Enrich with mDNS service browsing, if python-zeroconf is installed."""
+    try:
+        from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
+    except ImportError:
+        print("  (zeroconf not available — using reverse DNS names only)", file=sys.stderr)
+        return {}
+
+    found: dict[str, str] = {}
+    types = [
+        "_ssh._tcp.local.", "_http._tcp.local.", "_workstation._tcp.local.",
+        "_airplay._tcp.local.", "_raop._tcp.local.", "_googlecast._tcp.local.",
+        "_hap._tcp.local.", "_esphomelib._tcp.local.", "_smb._tcp.local.",
+        "_printer._tcp.local.", "_ipp._tcp.local.", "_sonos._tcp.local.",
+        "_home-assistant._tcp.local.", "_companion-link._tcp.local.",
+    ]
+
+    class L(ServiceListener):
+        def _grab(self, zc, type_, name):
+            try:
+                info = zc.get_service_info(type_, name, timeout=1200)
+            except Exception:
+                return
+            if not info:
+                return
+            server = (info.server or "").rstrip(".")
+            for addr in info.parsed_addresses():
+                if ":" not in addr and server:
+                    found.setdefault(addr, server)
+
+        add_service = update_service = _grab
+        def remove_service(self, *a): pass
+
+    zc = Zeroconf()
+    try:
+        browsers = [ServiceBrowser(zc, t, L()) for t in types]
+        time.sleep(seconds)
+        for b in browsers:
+            b.cancel()
+    finally:
+        zc.close()
+    return found
+
+
+def cached_names(cfg: dict, macs: dict[str, str]) -> tuple[dict[str, str], dict]:
+    """Surviving name cache, as (ip -> name, ip -> raw entry).
+
+    Entries are {ip: [name, mac]}; older configs wrote a bare {ip: name} string and are
+    still read. An entry whose MAC has since moved is dropped — DHCP handed that address
+    to something else, and this tool says names out loud, so a stale one actively misleads.
+    """
+    names: dict[str, str] = {}
+    kept: dict = {}
+    for ip, entry in cfg.get("names", {}).items():
+        name, mac = (entry, None) if isinstance(entry, str) else entry
+        if mac and macs.get(ip) and macs[ip] != mac:
+            continue
+        names[ip], kept[ip] = name, entry
+    return names, kept
+
+
+def discover(net: ipaddress.IPv4Network, use_mdns: bool = True,
+             refresh: bool = False) -> list[Host]:
+    print(f"Sweeping {net} …", file=sys.stderr)
+    live = sweep(net)
+    macs = arp_table()
+
+    cfg = load_config()
+    aliases = cfg.get("aliases", {})
+    cached, kept = cached_names(cfg, macs)
+
+    # Only resolve what we don't already know. A warm cache skips both the reverse-DNS
+    # round trip and zeroconf's fixed 3s browse window.
+    unknown = sorted(live) if refresh else sorted(
+        ip for ip in live if ip not in aliases and ip not in cached)
+    names: dict[str, str] = {}
+    if unknown:
+        print(f"  {len(live)} responding, {len(live) - len(unknown)} known from cache, "
+              f"resolving {len(unknown)} …", file=sys.stderr)
+        names = reverse_names(unknown)
+        if use_mdns:
+            # Scope to `unknown`: zeroconf browses the whole LAN, and letting it answer
+            # for already-cached hosts would silently rename them on every warm start.
+            wanted = set(unknown)
+            for ip, n in zeroconf_names().items():
+                if ip in wanted:
+                    names.setdefault(ip, n)
+    else:
+        print(f"  {len(live)} responding, all known from cache", file=sys.stderr)
+
+    hosts = []
+    for ip in sorted(live, key=lambda x: tuple(int(o) for o in x.split("."))):
+        name = aliases.get(ip) or names.get(ip) or cached.get(ip)
+        mac = macs.get(ip)
+        hosts.append(Host(ip=ip, name=name, mac=mac,
+                          vendor=OUI.get(mac[:8]) if mac else None))
+
+    # Cache misses too ([null, mac]): a device with no PTR record would otherwise be
+    # "unknown" on every start, forcing zeroconf's fixed 3s browse forever. The MAC
+    # guard means a genuinely new device on that address still gets resolved.
+    cfg["names"] = {**kept, **{h.ip: [h.name, h.mac] for h in hosts if h.name or h.mac}}
+    save_config(cfg)
+    return hosts
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG.read_text())
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG.write_text(json.dumps(cfg, indent=2, sort_keys=True))
+    except Exception:
+        pass
+
+
+# ───────────────────────────────────────────────────────────── selection ──
+
+def fuzzy_score(pattern: str, text: str) -> int | None:
+    """Subsequence match. Lower score = tighter match. None = no match."""
+    p, t = pattern.lower(), text.lower()
+    if not p:
+        return 0
+    if p in t:
+        return t.index(p)                      # substring beats scattered
+    pos, first, last = 0, None, 0
+    for ch in p:
+        pos = t.find(ch, pos)
+        if pos < 0:
+            return None
+        if first is None:
+            first = pos
+        last = pos
+        pos += 1
+    return 1000 + (last - first)
+
+
+def select(hosts: list[Host], patterns: list[str]) -> list[Host]:
+    if not patterns:
+        return hosts
+    chosen: dict[str, tuple[int, Host]] = {}
+    for pat in patterns:
+        hits = []
+        for h in hosts:
+            s = min((x for x in (fuzzy_score(pat, h.ip),
+                                 fuzzy_score(pat, h.name or "")) if x is not None),
+                    default=None)
+            if s is not None:
+                hits.append((s, h))
+        if not hits:
+            print(f"  no host matches {pat!r}", file=sys.stderr)
+        for s, h in hits:
+            if h.ip not in chosen or s < chosen[h.ip][0]:
+                chosen[h.ip] = (s, h)
+    return [h for _, h in sorted(chosen.values(), key=lambda x: x[1].ip)]
+
+
+def pick_interactive(hosts: list[Host]) -> list[Host]:
+    lines = [f"{h.ip:<16}{(h.name or ''):<34}{h.vendor or ''}" for h in hosts]
+    if shutil.which("fzf"):
+        p = subprocess.run(
+            ["fzf", "--multi", "--prompt=watch> ",
+             "--header=TAB to select multiple, ENTER to confirm, ESC for all"],
+            input="\n".join(lines), capture_output=True, text=True,
+        )
+        picked = {l.split()[0] for l in p.stdout.splitlines() if l.strip()}
+        return [h for h in hosts if h.ip in picked] or hosts
+
+    for i, l in enumerate(lines, 1):
+        print(f"{i:>3}. {l}")
+    raw = input("\nSelect (numbers/ranges, blank = all): ").strip()
+    if not raw:
+        return hosts
+    want: set[int] = set()
+    for part in re.split(r"[,\s]+", raw):
+        if "-" in part:
+            a, b = part.split("-", 1)
+            want.update(range(int(a), int(b) + 1))
+        elif part.isdigit():
+            want.add(int(part))
+    return [h for i, h in enumerate(hosts, 1) if i in want] or hosts
+
+
+# ──────────────────────────────────────────────────────────────── probing ──
+
+async def probe(hosts: list[Host], timeout_ms: int) -> dict[str, float | None] | None:
+    """One round of probes. None means the round failed and must not be scored."""
+    if HAS_FPING:
+        return await probe_fping([h.ip for h in hosts], timeout_ms)
+    results = await asyncio.gather(*(probe_one(h.ip, timeout_ms) for h in hosts))
+    return dict(results)
+
+
+async def probe_fping(ips: list[str], timeout_ms: int) -> dict[str, float | None] | None:
+    proc = await asyncio.create_subprocess_exec(
+        "fping", "-c", "1", "-t", str(timeout_ms), "-q", *ips,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,     # own process group, so we can reap grandchildren
+    )
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout_ms / 1000 + 2)
+    except asyncio.TimeoutError:
+        # A wedged fping must not read as "every host missed". Scoring that would
+        # announce a network-wide outage into your ear and freeze the display on a
+        # lie. Abandon the round instead and let the next one decide.
+        #
+        # Kill the group, not just the child: anything it forked inherits our stderr
+        # pipe, and while that pipe is held open the stream never sees EOF and
+        # proc.wait() blocks forever — trading one hang for another.
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        try:
+            await asyncio.wait_for(proc.wait(), 2)
+        except asyncio.TimeoutError:
+            pass                    # reaped by the OS; don't let cleanup stall us
+        return None
+    out: dict[str, float | None] = {ip: None for ip in ips}
+    for line in err.decode().splitlines():
+        m = re.match(r"\s*(\S+)\s*:.*?=\s*\d+/(\d+)/", line)
+        if not m:
+            continue
+        ip, recv = m.group(1), int(m.group(2))
+        if recv:
+            t = re.search(r"min/avg/max\s*=\s*[\d.]+/([\d.]+)/", line)
+            out[ip] = float(t.group(1)) if t else 0.0
+    return out
+
+
+async def probe_one(ip: str, timeout_ms: int) -> tuple[str, float | None]:
+    cmd = (["ping", "-c", "1", "-W", str(timeout_ms), "-t", "1", "-n", ip] if IS_MAC
+           else ["ping", "-c", "1", "-W", f"{timeout_ms / 1000:.1f}", "-n", ip])
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_ms / 1000 + 1)
+    except (asyncio.TimeoutError, FileNotFoundError):
+        return ip, None
+    if proc.returncode != 0:
+        return ip, None
+    m = re.search(r"time[=<]([\d.]+)", out.decode(errors="ignore"))
+    return ip, float(m.group(1)) if m else 0.0
+
+
+# ───────────────────────────────────────────────────────────────── speech ──
+
+def speech_cmd(voice: str | None) -> list[str] | None:
+    if shutil.which("say"):
+        return ["say"] + (["-v", voice] if voice else [])
+    if shutil.which("spd-say"):
+        return ["spd-say", "-w"]
+    if shutil.which("espeak"):
+        return ["espeak"]
+    return None
+
+
+def phrase(changes: list[tuple[Host, bool]]) -> str:
+    """One utterance covering everything that changed in this window."""
+    def clause(names: list[str], verb: str) -> str:
+        n = len(names)
+        if n == 1:
+            return f"{names[0]} is {verb}"
+        if n <= 4:
+            return f"{', '.join(names[:-1])} and {names[-1]} are {verb}"
+        return f"{n} hosts are {verb}: {', '.join(names[:3])} and {n - 3} others"
+
+    seen: dict[str, bool] = {}
+    for h, up in changes:                      # last state wins if one host flaps
+        seen[h.spoken] = up
+    down = [n for n, up in seen.items() if not up]
+    up = [n for n, up in seen.items() if up]
+    bits = []
+    if down:
+        bits.append(clause(down, "down"))
+    if up:
+        bits.append(clause(up, "back"))
+    return ". ".join(bits)
+
+
+# ─────────────────────────────────────────────────────────────── rendering ──
+
+CLR, HOME, DIM, RST, GRN, RED, YEL = "\033[J", "\033[H", "\033[2m", "\033[0m", "\033[32m", "\033[31m", "\033[33m"
+
+
+def human(seconds: float) -> str:
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def render(hosts: list[Host], started: float, speaking: bool, events: deque[str]) -> None:
+    now = time.time()
+    width = shutil.get_terminal_size((100, 40)).columns
+    namew = max(12, min(30, max((len(h.label) for h in hosts), default=12)))
+
+    lines = [
+        f"netwatch  ·  {len(hosts)} hosts  ·  up {human(now - started)}  ·  "
+        f"{'speech on' if speaking else 'speech off'}  ·  {'fping' if HAS_FPING else 'ping'}  ·  ctrl-c to quit",
+        "",
+        f"{'':2}{'HOST':<{namew}} {'IP':<16} {'RTT':>7} {'FOR':>8} {'LOSS':>6}  RECENT",
+    ]
+    for h in sorted(hosts, key=lambda x: (x.up is not False, x.label.lower())):
+        if h.up is None:
+            dot, col = "·", DIM
+        elif h.up:
+            dot, col = "●", GRN
+        else:
+            dot, col = "●", RED
+        rtt = f"{h.last_rtt:.1f}ms" if (h.up and h.last_rtt is not None) else "—"
+        # A host that answered the startup sweep and never again (a phone with a
+        # randomised MAC, say) otherwise shows a meaningless "down for 4m12s".
+        if h.recv == 0 and h.sent:
+            dur = "never seen"
+        else:
+            dur = human(now - h.last_change) if h.last_change else "—"
+        loss = f"{100 * (h.sent - h.recv) / h.sent:.0f}%" if h.sent else "—"
+        lines.append(
+            f"{col}{dot} {h.label[:namew]:<{namew}}{RST} {h.ip:<16} {rtt:>7} {dur:>8} "
+            f"{(YEL if h.sent and h.recv < h.sent else DIM)}{loss:>6}{RST}  {DIM}{h.history[-24:]}{RST}"
+        )
+    if events:
+        lines += ["", f"{DIM}── log ──{RST}"] + list(events)[-8:]
+
+    sys.stdout.write(HOME + CLR + "\n".join(l[:width + 40] for l in lines) + "\n")
+    sys.stdout.flush()
+
+
+# ──────────────────────────────────────────────────────────────────── main ──
+
+async def run(hosts: list[Host], args: argparse.Namespace) -> None:
+    started = time.time()
+    events: deque[str] = deque(maxlen=EVENT_LOG_LEN)
+    changes: asyncio.Queue[tuple[Host, bool]] = asyncio.Queue()
+    utterances: asyncio.Queue[tuple[float, str]] = asyncio.Queue()
+    say = speech_cmd(args.voice) if not args.no_speak else None
+    if not args.no_speak and say is None:
+        print("no TTS binary found (say/spd-say/espeak) — running silent", file=sys.stderr)
+
+    logf = open(args.log, "a", buffering=1) if args.log else None
+
+    async def speaker() -> None:
+        while True:
+            queued, text = await utterances.get()
+            # Speech is serialised, so a burst of changes builds a backlog. Reading out
+            # a stale one describes a network that has already moved on — worse than
+            # silence when you're stood at the panel acting on what you hear.
+            if say and time.monotonic() - queued < STALE_SPEECH:
+                p = await asyncio.create_subprocess_exec(*say, text)
+                await p.wait()          # serialised: never talks over itself
+
+    async def coalescer() -> None:
+        while True:
+            batch = [await changes.get()]
+            deadline = asyncio.get_running_loop().time() + args.coalesce
+            while (rem := deadline - asyncio.get_running_loop().time()) > 0:
+                try:
+                    batch.append(await asyncio.wait_for(changes.get(), rem))
+                except asyncio.TimeoutError:
+                    break
+            await utterances.put((time.monotonic(), phrase(batch)))
+
+    async def poller() -> None:
+        while True:
+            t0 = time.time()
+            results = await probe(hosts, args.timeout)
+            if results is None:
+                events.append(f"  {YEL}!{RST} {time.strftime('%H:%M:%S')}  "
+                              f"probe stalled — round skipped")
+                render(hosts, started, say is not None, events)
+                await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))
+                continue
+            for h in hosts:
+                rtt = results.get(h.ip)
+                alive = rtt is not None
+                h.sent += 1
+                h.recv += alive
+                h.history = (h.history + ("▀" if alive else "▁"))[-HISTORY_LEN:]
+                if alive:
+                    h.last_rtt, h.ok_streak, h.fail_streak = rtt, h.ok_streak + 1, 0
+                else:
+                    h.ok_streak = 0
+                    h.fail_streak += 1
+
+                if h.up is None:                                  # establish baseline
+                    if h.ok_streak >= args.up_after or h.fail_streak >= args.down_after:
+                        h.up, h.last_change = alive, time.time()
+                elif h.up and h.fail_streak >= args.down_after:
+                    h.up, h.last_change = False, time.time()
+                    await changes.put((h, False))
+                    stamp = time.strftime("%H:%M:%S")
+                    events.append(f"  {RED}▼{RST} {stamp}  {h.label} down")
+                    if logf:
+                        logf.write(f"{stamp},{h.ip},{h.label},down\n")
+                elif h.up is False and h.ok_streak >= args.up_after:
+                    h.up, h.last_change = True, time.time()
+                    await changes.put((h, True))
+                    stamp = time.strftime("%H:%M:%S")
+                    events.append(f"  {GRN}▲{RST} {stamp}  {h.label} up")
+                    if logf:
+                        logf.write(f"{stamp},{h.ip},{h.label},up\n")
+
+            render(hosts, started, say is not None, events)
+            await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))
+
+    sys.stdout.write("\033[?25l")       # hide cursor
+    try:
+        await asyncio.gather(poller(), coalescer(), speaker())
+    finally:
+        sys.stdout.write("\033[?25h")
+        if logf:
+            logf.close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Watch LAN hosts, announce up/down out loud.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__)
+    ap.add_argument("patterns", nargs="*", help="fuzzy host filters (default: all)")
+    ap.add_argument("--subnet", help="CIDR to sweep (default: guess local /24)")
+    ap.add_argument("--hosts-file", help="skip discovery; one host/IP per line")
+    ap.add_argument("--pick", action="store_true", help="interactive selection (fzf)")
+    ap.add_argument("--discover-only", action="store_true", help="print inventory, exit")
+    ap.add_argument("--interval", type=float, default=1.0,
+                    help="minimum seconds between rounds (a round waits for the slowest "
+                         "host, so --timeout can push the real gap higher)")
+    # 1200ms clears the ~819ms 802.11 DTIM sleep cycle (beacon 102.4ms × DTIM 8).
+    # Battery/power-save devices answer every ping, just late; a shorter timeout
+    # bisects that distribution and manufactures ~40% loss on perfectly healthy hosts.
+    ap.add_argument("--timeout", type=int, default=1200, help="probe timeout, ms")
+    ap.add_argument("--down-after", type=int, default=3, help="consecutive misses = down")
+    ap.add_argument("--up-after", type=int, default=1, help="consecutive hits = up")
+    ap.add_argument("--coalesce", type=float, default=0.8,
+                    help="window for merging simultaneous changes into one utterance")
+    ap.add_argument("--voice", help="say(1) voice, e.g. Daniel")
+    ap.add_argument("--no-speak", action="store_true")
+    ap.add_argument("--no-mdns", action="store_true", help="skip zeroconf browsing")
+    ap.add_argument("--refresh-names", action="store_true",
+                    help="re-resolve every name instead of trusting the cache")
+    ap.add_argument("--log", help="append events to CSV (handy for labelling ports)")
+    args = ap.parse_args()
+
+    if not HAS_FPING and not shutil.which("ping"):
+        sys.exit("no ping or fping binary found — install one (brew install fping)")
+
+    if args.hosts_file:
+        hosts = []
+        for line in Path(args.hosts_file).read_text().splitlines():
+            line = line.split("#")[0].strip()
+            if not line:
+                continue
+            try:
+                ip = socket.gethostbyname(line)
+            except socket.gaierror:
+                print(f"  cannot resolve {line}", file=sys.stderr)
+                continue
+            if any(h.ip == ip for h in hosts):
+                continue
+            hosts.append(Host(ip=ip, name=None if ip == line else line))
+    else:
+        net = ipaddress.ip_network(args.subnet, strict=False) if args.subnet else local_subnet()
+        hosts = discover(net, use_mdns=not args.no_mdns, refresh=args.refresh_names)
+
+    if not hosts:
+        sys.exit("no hosts found")
+
+    if args.discover_only:
+        for h in hosts:
+            print(f"{h.ip:<16}{(h.name or '—'):<36}{h.mac or '':<20}{h.vendor or ''}")
+        return
+
+    hosts = pick_interactive(hosts) if args.pick else select(hosts, args.patterns)
+    if not hosts:
+        sys.exit("nothing selected")
+
+    try:
+        asyncio.run(run(hosts, args))
+    except KeyboardInterrupt:
+        print("\nbye")
+
+
+if __name__ == "__main__":
+    main()
