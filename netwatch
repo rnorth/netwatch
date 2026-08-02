@@ -107,6 +107,24 @@ class Host:
 
 # ───────────────────────────────────────────────────────────── discovery ──
 
+CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def safe(name: str | None) -> str | None:
+    """Strip control characters from a name learned off the network.
+
+    PTR records and mDNS announcements are just bytes some other machine chose, and
+    this program prints them to a terminal, says them out loud, writes them to CSV and
+    caches them in ~/.netwatch.json. An ESC in a name is a live escape sequence by the
+    time it reaches the terminal; a newline is an extra row the height cap never counted,
+    which scrolls the frame the cap exists to keep still. Cheapest at the door, once,
+    rather than at each of the four places a name escapes to.
+    """
+    if name is None:
+        return None
+    return CTRL.sub("", name).strip() or None
+
+
 def local_subnet() -> ipaddress.IPv4Network:
     """Best guess at the local /24."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -284,7 +302,7 @@ def discover(net: ipaddress.IPv4Network, use_mdns: bool = True,
 
     hosts = []
     for ip in sorted(live, key=lambda x: tuple(int(o) for o in x.split("."))):
-        name = aliases.get(ip) or names.get(ip) or cached.get(ip)
+        name = safe(aliases.get(ip) or names.get(ip) or cached.get(ip))
         mac = macs.get(ip)
         hosts.append(Host(ip=ip, name=name, mac=mac,
                           vendor=OUI.get(mac[:8]) if mac else None))
@@ -713,7 +731,7 @@ def main() -> None:
                 continue
             if any(h.ip == ip for h in hosts):
                 continue
-            hosts.append(Host(ip=ip, name=None if ip == line else line))
+            hosts.append(Host(ip=ip, name=None if ip == line else safe(line)))
     else:
         net = ipaddress.ip_network(args.subnet, strict=False) if args.subnet else local_subnet()
         hosts = discover(net, use_mdns=not args.no_mdns, refresh=args.refresh_names)
