@@ -2,6 +2,7 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
+#     "rich>=14",
 #     "zeroconf>=0.132",
 # ]
 # ///
@@ -15,8 +16,9 @@ Built for the "I'm in the patch panel cabinet and can't see the screen" problem.
   uv run netwatch.py --pick                 # interactive picker (fzf if installed)
   uv run netwatch.py --discover-only        # just print the inventory and exit
 
-Also runs under a bare `python3 netwatch.py` — zeroconf is imported defensively,
-so you lose mDNS service browsing and nothing else.
+The live display needs `rich`, so a bare `python3 netwatch.py` now requires it on the
+path (`pip install rich`); zeroconf stays optional and defensively imported, costing
+only mDNS service browsing. Run it through `uv` and neither is your problem.
 
 Optional: brew install fping fzf
   fping = one process for all probes (lighter, and no per-host process churn)
@@ -44,6 +46,11 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from rich.console import Group
+from rich.live import Live
+from rich.table import Table
+from rich.text import Text
 
 CONFIG = Path.home() / ".netwatch.json"
 IS_MAC = sys.platform == "darwin"
@@ -495,41 +502,6 @@ def phrase(changes: list[tuple[Host, bool]]) -> str:
 
 # ─────────────────────────────────────────────────────────────── rendering ──
 
-CLR, HOME, DIM, RST, GRN, RED, YEL = "\033[J", "\033[H", "\033[2m", "\033[0m", "\033[32m", "\033[31m", "\033[33m"
-EL, WIPE = "\033[K", "\033[2J"                  # erase line / whole screen
-ALT_ON, ALT_OFF = "\033[?1049h", "\033[?1049l"  # alternate screen buffer
-CUR_HIDE, CUR_SHOW = "\033[?25l", "\033[?25h"
-
-SGR = re.compile(r"\033\[[0-9;]*m")
-
-
-def clip(text: str, width: int) -> str:
-    """Truncate to `width` visible columns, not counting colour escapes.
-
-    Escapes occupy no columns, so slicing the raw string both cuts real characters
-    short and — the reason this exists — lets through a line wider than the terminal.
-    That line wraps, the wrap adds a row, and the frame scrolls out from under the
-    cursor-home we redraw against. Re-closes a colour span if the cut lands inside one.
-    """
-    if width <= 0:
-        return ""
-    out: list[str] = []
-    visible, open_colour, pos = 0, False, 0
-    for m in [*SGR.finditer(text), None]:
-        chunk = text[pos:len(text) if m is None else m.start()]
-        if visible + len(chunk) > width:
-            out.append(chunk[:width - visible])
-            return "".join(out) + (RST if open_colour else "")
-        out.append(chunk)
-        visible += len(chunk)
-        if m is None:
-            break
-        out.append(m.group())
-        open_colour = m.group() != RST
-        pos = m.end()
-    return "".join(out)
-
-
 def human(seconds: float) -> str:
     s = int(seconds)
     if s < 60:
@@ -539,25 +511,25 @@ def human(seconds: float) -> str:
     return f"{s // 3600}h{(s % 3600) // 60:02d}m"
 
 
-def render(hosts: list[Host], started: float, speaking: bool, events: deque[str],
-           clear: bool = False) -> None:
+def frame(hosts: list[Host], started: float, speaking: bool, events: deque[Text]) -> Group:
+    """One whole-screen renderable. Live crops it to the window, so it cannot scroll."""
     now = time.time()
-    width, height = shutil.get_terminal_size((100, 40))
-    namew = max(12, min(30, max((len(h.label) for h in hosts), default=12)))
 
-    lines = [
-        f"netwatch  ·  {len(hosts)} hosts  ·  up {human(now - started)}  ·  "
-        f"{'speech on' if speaking else 'speech off'}  ·  {'fping' if HAS_FPING else 'ping'}  ·  ctrl-c to quit",
-        "",
-        f"{'':2}{'HOST':<{namew}} {'IP':<16} {'RTT':>7} {'FOR':>8} {'LOSS':>6}  RECENT",
-    ]
+    # Every column crops rather than wraps. A wrapped cell would silently cost a second
+    # row, which is how the frame outgrew the window in the first place.
+    table = Table(box=None, pad_edge=False, padding=(0, 1, 0, 0))
+    # The dot rides in the HOST cell rather than a column of its own: under width
+    # pressure Rich shrinks columns, and the up/down dot is the last thing that should
+    # be squeezed out of a display you read from across the room.
+    table.add_column("HOST", no_wrap=True, overflow="ellipsis", max_width=32)
+    table.add_column("IP", no_wrap=True, overflow="ellipsis", width=16)
+    table.add_column("RTT", justify="right", no_wrap=True, overflow="crop", width=7)
+    table.add_column("FOR", justify="right", no_wrap=True, overflow="crop", width=10)
+    table.add_column("LOSS", justify="right", no_wrap=True, overflow="crop", width=6)
+    table.add_column("RECENT", no_wrap=True, overflow="crop")
+
     for h in sorted(hosts, key=lambda x: (x.up is not False, x.label.lower())):
-        if h.up is None:
-            dot, col = "·", DIM
-        elif h.up:
-            dot, col = "●", GRN
-        else:
-            dot, col = "●", RED
+        dot = Text("·", style="dim") if h.up is None else Text("●", style="green" if h.up else "red")
         rtt = f"{h.last_rtt:.1f}ms" if (h.up and h.last_rtt is not None) else "—"
         # A host that answered the startup sweep and never again (a phone with a
         # randomised MAC, say) otherwise shows a meaningless "down for 4m12s".
@@ -566,33 +538,34 @@ def render(hosts: list[Host], started: float, speaking: bool, events: deque[str]
         else:
             dur = human(now - h.last_change) if h.last_change else "—"
         loss = f"{100 * (h.sent - h.recv) / h.sent:.0f}%" if h.sent else "—"
-        lines.append(
-            f"{col}{dot} {h.label[:namew]:<{namew}}{RST} {h.ip:<16} {rtt:>7} {dur:>8} "
-            f"{(YEL if h.sent and h.recv < h.sent else DIM)}{loss:>6}{RST}  {DIM}{h.history[-24:]}{RST}"
+        table.add_row(
+            # Text(), never markup: a name off the network could otherwise contain
+            # square brackets that Rich would read as style tags.
+            Text.assemble(dot, " ", h.label),
+            Text(h.ip),
+            Text(rtt),
+            Text(dur),
+            Text(loss, style="yellow" if h.sent and h.recv < h.sent else "dim"),
+            Text(h.history[-24:], style="dim"),
         )
+
+    head = Text.assemble(
+        "netwatch  ·  ", f"{len(hosts)} hosts", "  ·  up ", human(now - started),
+        "  ·  ", "speech on" if speaking else "speech off",
+        "  ·  ", "fping" if HAS_FPING else "ping", "  ·  ctrl-c to quit",
+        no_wrap=True, overflow="ellipsis",
+    )
+    parts: list = [head, "", table]
     if events:
-        lines += ["", f"{DIM}── log ──{RST}"] + list(events)[-8:]
-
-    # Never hand the terminal more rows than it has: the overflow would scroll, and
-    # the next frame's cursor-home would then land mid-display. Down hosts sort first
-    # (above), so what falls off the bottom is what you're least likely to want.
-    if len(lines) > height:
-        dropped = len(lines) - (height - 1)
-        lines = lines[:height - 1] + [f"{DIM}… +{dropped} more (resize to see all){RST}"]
-
-    # width - 1 leaves the last column untouched. Terminals disagree about whether a
-    # glyph in the final column wraps immediately or defers, and one row of scroll is
-    # all it takes to tear the frame; a spare column is the cheaper side of that bet.
-    body = "\n".join(clip(l, width - 1) + EL for l in lines)
-    sys.stdout.write((WIPE if clear else "") + HOME + body + CLR)
-    sys.stdout.flush()
+        parts += ["", Text("── log ──", style="dim"), *list(events)[-8:]]
+    return Group(*parts)
 
 
 # ──────────────────────────────────────────────────────────────────── main ──
 
 async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     started = time.time()
-    events: deque[str] = deque(maxlen=EVENT_LOG_LEN)
+    events: deque[Text] = deque(maxlen=EVENT_LOG_LEN)
     changes: asyncio.Queue[tuple[Host, bool]] = asyncio.Queue()
     utterances: asyncio.Queue[tuple[float, str]] = asyncio.Queue()
     say = speech_cmd(args.voice) if not args.no_speak else None
@@ -601,8 +574,10 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
 
     logf = open(args.log, "a", buffering=1) if args.log else None
 
-    def repaint(clear: bool = False) -> None:
-        render(hosts, started, say is not None, events, clear=clear)
+    live = Live(refresh_per_second=4, screen=True)
+
+    def repaint() -> None:
+        live.update(frame(hosts, started, say is not None, events))
 
     async def speaker() -> None:
         while True:
@@ -630,8 +605,9 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
             t0 = time.time()
             results = await probe(hosts, args.timeout)
             if results is None:
-                events.append(f"  {YEL}!{RST} {time.strftime('%H:%M:%S')}  "
-                              f"probe stalled — round skipped")
+                events.append(Text.assemble(("  ! ", "yellow"), time.strftime("%H:%M:%S"),
+                                            "  probe stalled — round skipped",
+                                            no_wrap=True, overflow="ellipsis"))
                 repaint()
                 await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))
                 continue
@@ -654,34 +630,40 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
                     h.up, h.last_change = False, time.time()
                     await changes.put((h, False))
                     stamp = time.strftime("%H:%M:%S")
-                    events.append(f"  {RED}▼{RST} {stamp}  {h.label} down")
+                    events.append(Text.assemble(("  ▼ ", "red"), stamp, "  ", h.label, " down",
+                                                no_wrap=True, overflow="ellipsis"))
                     if logf:
                         logf.write(f"{stamp},{h.ip},{h.label},down\n")
                 elif h.up is False and h.ok_streak >= args.up_after:
                     h.up, h.last_change = True, time.time()
                     await changes.put((h, True))
                     stamp = time.strftime("%H:%M:%S")
-                    events.append(f"  {GRN}▲{RST} {stamp}  {h.label} up")
+                    events.append(Text.assemble(("  ▲ ", "green"), stamp, "  ", h.label, " up",
+                                                no_wrap=True, overflow="ellipsis"))
                     if logf:
                         logf.write(f"{stamp},{h.ip},{h.label},up\n")
 
             repaint()
             await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))
 
-    # The alternate screen keeps the whole run off your scrollback: discovery output
-    # and shell history come back untouched on exit, and no frame can ever leak into it.
-    sys.stdout.write(ALT_ON + CUR_HIDE)
-    loop = asyncio.get_running_loop()
-    # Frames only land once per round, so without this a resize leaves the display torn
-    # for a second or more — and shrinking is the ugly direction. WIPE clears the reflow
-    # debris that an erase-below wouldn't reach.
-    loop.add_signal_handler(signal.SIGWINCH, lambda: repaint(clear=True))
+    # screen=True is the whole fix: Live owns the alternate screen, redraws the frame
+    # in place and crops it to the window, so the display cannot scroll however many
+    # hosts you watch or however small you drag the terminal. Its own refresh ticker
+    # picks resizes up within ~250ms, which is why there is no SIGWINCH handling here.
     try:
-        await asyncio.gather(poller(), coalescer(), speaker())
+        with live:
+            work = asyncio.gather(poller(), coalescer(), speaker())
+            # A context manager unwinds on exceptions, not on signals. SIGHUP is what a
+            # closing terminal window sends and SIGTERM what `pkill` sends; without these
+            # the process dies mid-frame and leaves you on the alternate screen with no
+            # cursor, needing `reset`. Cancelling lets `with` exit the way it wants to.
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                loop.add_signal_handler(sig, work.cancel)
+            await work
+    except asyncio.CancelledError:
+        pass
     finally:
-        loop.remove_signal_handler(signal.SIGWINCH)
-        sys.stdout.write(CUR_SHOW + ALT_OFF)
-        sys.stdout.flush()
         if logf:
             logf.close()
 
