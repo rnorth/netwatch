@@ -478,6 +478,38 @@ def phrase(changes: list[tuple[Host, bool]]) -> str:
 # ─────────────────────────────────────────────────────────────── rendering ──
 
 CLR, HOME, DIM, RST, GRN, RED, YEL = "\033[J", "\033[H", "\033[2m", "\033[0m", "\033[32m", "\033[31m", "\033[33m"
+EL, WIPE = "\033[K", "\033[2J"                  # erase line / whole screen
+ALT_ON, ALT_OFF = "\033[?1049h", "\033[?1049l"  # alternate screen buffer
+CUR_HIDE, CUR_SHOW = "\033[?25l", "\033[?25h"
+
+SGR = re.compile(r"\033\[[0-9;]*m")
+
+
+def clip(text: str, width: int) -> str:
+    """Truncate to `width` visible columns, not counting colour escapes.
+
+    Escapes occupy no columns, so slicing the raw string both cuts real characters
+    short and — the reason this exists — lets through a line wider than the terminal.
+    That line wraps, the wrap adds a row, and the frame scrolls out from under the
+    cursor-home we redraw against. Re-closes a colour span if the cut lands inside one.
+    """
+    if width <= 0:
+        return ""
+    out: list[str] = []
+    visible, open_colour, pos = 0, False, 0
+    for m in [*SGR.finditer(text), None]:
+        chunk = text[pos:len(text) if m is None else m.start()]
+        if visible + len(chunk) > width:
+            out.append(chunk[:width - visible])
+            return "".join(out) + (RST if open_colour else "")
+        out.append(chunk)
+        visible += len(chunk)
+        if m is None:
+            break
+        out.append(m.group())
+        open_colour = m.group() != RST
+        pos = m.end()
+    return "".join(out)
 
 
 def human(seconds: float) -> str:
@@ -489,9 +521,10 @@ def human(seconds: float) -> str:
     return f"{s // 3600}h{(s % 3600) // 60:02d}m"
 
 
-def render(hosts: list[Host], started: float, speaking: bool, events: deque[str]) -> None:
+def render(hosts: list[Host], started: float, speaking: bool, events: deque[str],
+           clear: bool = False) -> None:
     now = time.time()
-    width = shutil.get_terminal_size((100, 40)).columns
+    width, height = shutil.get_terminal_size((100, 40))
     namew = max(12, min(30, max((len(h.label) for h in hosts), default=12)))
 
     lines = [
@@ -522,7 +555,18 @@ def render(hosts: list[Host], started: float, speaking: bool, events: deque[str]
     if events:
         lines += ["", f"{DIM}── log ──{RST}"] + list(events)[-8:]
 
-    sys.stdout.write(HOME + CLR + "\n".join(l[:width + 40] for l in lines) + "\n")
+    # Never hand the terminal more rows than it has: the overflow would scroll, and
+    # the next frame's cursor-home would then land mid-display. Down hosts sort first
+    # (above), so what falls off the bottom is what you're least likely to want.
+    if len(lines) > height:
+        dropped = len(lines) - (height - 1)
+        lines = lines[:height - 1] + [f"{DIM}… +{dropped} more (resize to see all){RST}"]
+
+    # width - 1 leaves the last column untouched. Terminals disagree about whether a
+    # glyph in the final column wraps immediately or defers, and one row of scroll is
+    # all it takes to tear the frame; a spare column is the cheaper side of that bet.
+    body = "\n".join(clip(l, width - 1) + EL for l in lines)
+    sys.stdout.write((WIPE if clear else "") + HOME + body + CLR)
     sys.stdout.flush()
 
 
@@ -538,6 +582,9 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
         print("no TTS binary found (say/spd-say/espeak) — running silent", file=sys.stderr)
 
     logf = open(args.log, "a", buffering=1) if args.log else None
+
+    def repaint(clear: bool = False) -> None:
+        render(hosts, started, say is not None, events, clear=clear)
 
     async def speaker() -> None:
         while True:
@@ -567,7 +614,7 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
             if results is None:
                 events.append(f"  {YEL}!{RST} {time.strftime('%H:%M:%S')}  "
                               f"probe stalled — round skipped")
-                render(hosts, started, say is not None, events)
+                repaint()
                 await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))
                 continue
             for h in hosts:
@@ -600,14 +647,23 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
                     if logf:
                         logf.write(f"{stamp},{h.ip},{h.label},up\n")
 
-            render(hosts, started, say is not None, events)
+            repaint()
             await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))
 
-    sys.stdout.write("\033[?25l")       # hide cursor
+    # The alternate screen keeps the whole run off your scrollback: discovery output
+    # and shell history come back untouched on exit, and no frame can ever leak into it.
+    sys.stdout.write(ALT_ON + CUR_HIDE)
+    loop = asyncio.get_running_loop()
+    # Frames only land once per round, so without this a resize leaves the display torn
+    # for a second or more — and shrinking is the ugly direction. WIPE clears the reflow
+    # debris that an erase-below wouldn't reach.
+    loop.add_signal_handler(signal.SIGWINCH, lambda: repaint(clear=True))
     try:
         await asyncio.gather(poller(), coalescer(), speaker())
     finally:
-        sys.stdout.write("\033[?25h")
+        loop.remove_signal_handler(signal.SIGWINCH)
+        sys.stdout.write(CUR_SHOW + ALT_OFF)
+        sys.stdout.flush()
         if logf:
             logf.close()
 
