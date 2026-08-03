@@ -9,7 +9,7 @@ of the screen. netwatch probes the hosts you select once a second, and speaks th
 each host as it goes down or comes back.
 
 ```
-netwatch · 4 hosts · up 4m18s · [s]peech on · [n]ames short · fping · ctrl-c to quit
+netwatch · 4 hosts · up 4m18s · [s]peech on · [n]ames short · fping · [q]uit
 
 HOST            IP                   RTT        FOR   LOSS RECENT
 ● garage-cam    192.168.1.87           —         8s    31% ▁▁▁▁▁▁▁▁▁▁▁▁
@@ -83,8 +83,8 @@ netwatch --discover-only     # print the inventory and exit
 
 On startup netwatch sweeps the local /24, reads the ARP table for MAC addresses, and
 resolves names for any address it does not already know. It then takes over the terminal
-with a full-screen display. Press `s` to toggle speech, `n` to toggle full names, and
-ctrl-c to quit.
+with a full-screen display. Press `s` to toggle speech, `n` to toggle full names, and `q`
+or ctrl-c to quit.
 
 Positional arguments are fuzzy filters, matched against both the name and the address of
 every host. A substring match beats a scattered one. Passing several patterns watches the
@@ -102,6 +102,10 @@ union of their matches.
 | `RECENT` | Sparkline of the last 24 probes |
 
 Down hosts sort to the top. The log below the table holds the last 8 state changes.
+
+The header shows each hotkey in brackets, as `[s]peech on`. When netwatch cannot read the
+keyboard — stdin is a pipe, or it is running as a background job — the brackets are gone
+and the header reads `ctrl-c to quit`.
 
 The display owns the alternate screen, so it redraws in place and never scrolls. Redirecting
 output to a file therefore captures nothing. To keep a record, use `--log`.

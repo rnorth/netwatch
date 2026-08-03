@@ -642,7 +642,8 @@ def frame(hosts: list[Host], started: float, speaking: bool | None, full_names: 
     head = Text.assemble(
         "netwatch · ", f"{len(hosts)} hosts", " · up ", human(now - started),
         " · ", speech, " · ", hint("n", f"ames {'full' if full_names else 'short'}"),
-        " · ", "fping" if HAS_FPING else "ping", " · ctrl-c to quit",
+        " · ", "fping" if HAS_FPING else "ping",
+        " · ", "[q]uit" if keys else "ctrl-c to quit",
         no_wrap=True, overflow="ellipsis",
     )
     parts: list = [head, "", table]
@@ -729,6 +730,7 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     speaking = not args.no_speak
     full_names = args.full_names
     keys_live = False               # set once cbreak_keys says there is a keyboard
+    work: asyncio.Future | None = None      # the gather q cancels
 
     logf = open(args.log, "a", buffering=1) if args.log else None
 
@@ -752,6 +754,10 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
                 speaking = not speaking
             elif ch in "nN":
                 full_names = not full_names
+            elif ch in "qQ" and work:
+                # Cancelling is how ctrl-c gets here too, so the same unwind runs.
+                work.cancel()
+                return
         repaint()
 
     async def speaker() -> None:
