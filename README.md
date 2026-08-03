@@ -1,0 +1,173 @@
+# netwatch
+
+netwatch watches hosts on a local network and announces link state changes out loud. This
+README covers installation, daily use, and configuration. It is for anyone running the tool
+on macOS or Linux.
+
+It exists for one situation: you are behind the rack with a cable in your hand and no view
+of the screen. netwatch probes the hosts you select once a second, and speaks the name of
+each host as it goes down or comes back.
+
+```
+netwatch  ·  4 hosts  ·  up 4m18s  ·  speech on  ·  fping  ·  ctrl-c to quit
+
+HOST                     IP                   RTT         FOR    LOSS  RECENT
+● loft-ap                192.168.1.42       3.1ms      1h02m      0%  ▀▀▀▀▀▀▀▀▀▀▀▀
+● nas                    192.168.1.10       0.9ms      1h02m      0%  ▀▀▀▀▀▀▀▀▀▀▀▀
+● cam-1                192.168.1.59      14.2ms      1h02m      2%  ▀▀▀▀▁▀▀▀▀▀▀▀
+● garage-cam             192.168.1.87           —         8s     31%  ▁▁▁▁▁▁▁▁▁▁▁▁
+
+── log ──
+  ▼ 21:14:02  garage-cam down
+```
+
+## Requirements
+
+- Python 3.10 or later
+- `ping`, or `fping` for lighter probing
+- A speech binary: `say` on macOS, `spd-say` or `espeak` on Linux
+
+[uv](https://docs.astral.sh/uv/) is the recommended way to run netwatch. uv reads the
+inline dependency block in the script and installs `dnspython`, `rich`, and `zeroconf` on
+the first run. Under a bare `python3`, install `rich` and `dnspython` yourself. `zeroconf`
+stays optional, and without it, hosts that announce themselves only over mDNS show as bare
+addresses.
+
+Two optional tools improve the experience:
+
+```
+brew install fping fzf
+```
+
+`fping` replaces one `ping` process per host with a single process for the whole round.
+`fzf` gives a better multi-select in `--pick` mode.
+
+## Install
+
+1. Clone this repository.
+2. Make the script executable: `chmod +x netwatch`.
+3. Link it onto your PATH: `ln -s "$PWD/netwatch" ~/bin/netwatch`.
+
+Edit the file in the repository rather than through the symlink.
+
+## Use
+
+```
+netwatch                     # watch every host that answers
+netwatch nas ap- .20         # fuzzy-filter to a subset
+netwatch --pick              # choose from a list
+netwatch --discover-only     # print the inventory and exit
+```
+
+On startup netwatch sweeps the local /24, reads the ARP table for MAC addresses, and
+resolves names for any address it does not already know. It then takes over the terminal
+with a full-screen display. Press ctrl-c to quit.
+
+Positional arguments are fuzzy filters, matched against both the name and the address of
+every host. A substring match beats a scattered one. Passing several patterns watches the
+union of their matches.
+
+### The display
+
+| Column | Meaning |
+| --- | --- |
+| `●` | Green for up, red for down, grey until the state is established |
+| `HOST` | Name, or the address for an unnamed host |
+| `RTT` | Round-trip time of the last successful probe |
+| `FOR` | Time in the current state. `never seen` marks a host that answered the startup sweep and nothing since |
+| `LOSS` | Percentage of probes lost since startup |
+| `RECENT` | Sparkline of the last 24 probes |
+
+Down hosts sort to the top. The log below the table holds the last 8 state changes.
+
+The display owns the alternate screen, so it redraws in place and never scrolls. Redirecting
+output to a file therefore captures nothing. To keep a record, use `--log`.
+
+### Speech
+
+Changes inside an 0.8 second window merge into one utterance, so a switch reboot produces
+"5 hosts are down: nas, loft-ap, cam-1 and 2 others" rather than five separate sentences.
+Up to four names are read out in full. Utterances are spoken one at a time and never
+overlap.
+
+If an utterance waits more than 10 seconds behind others, netwatch drops it. Stale
+announcements describe a network that has already moved on, which is worse than silence
+when you are acting on what you hear.
+
+Speech is on by default. To turn it off, pass `--no-speak`.
+
+### Names
+
+netwatch takes the name of a host from the first of these that produces one:
+
+1. An alias from the configuration file.
+2. A reverse DNS PTR record from the configured resolver.
+3. An mDNS service announcement collected over a 3 second browse.
+4. The name cache from an earlier run.
+
+Reverse DNS goes to the resolver directly rather than through `socket.gethostbyaddr`. On
+macOS that call races unicast PTR against multicast DNS and returns whichever answers
+first, which makes the resulting name a coin flip.
+
+Resolution runs only for addresses that are neither aliased nor cached, so a warm start
+skips both the DNS round trip and the mDNS browse. netwatch caches misses as well as hits.
+If DHCP moves an address to a different MAC, the cached name for that address is dropped.
+
+To re-resolve every name, run `netwatch --refresh-names`.
+
+## Configuration
+
+Aliases and the name cache live in `~/.netwatch.json`.
+
+```json
+{
+  "aliases": {
+    "192.168.1.42": "Loft AP"
+  }
+}
+```
+
+Aliases outrank every other source of names, and netwatch never overwrites them. If a name
+is wrong or unhelpful, pin it here. netwatch owns the `names` key and rewrites it on every
+run.
+
+## Options
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--subnet CIDR` | local /24 | Sweep a different range |
+| `--hosts-file PATH` | — | Skip discovery and read one host or address per line |
+| `--pick` | off | Select hosts from a list, using `fzf` when installed |
+| `--discover-only` | off | Print the inventory and exit |
+| `--interval SECONDS` | 1.0 | Minimum gap between rounds |
+| `--timeout MS` | 1200 | Probe timeout |
+| `--down-after N` | 3 | Consecutive misses that mark a host down |
+| `--up-after N` | 1 | Consecutive hits that mark a host up |
+| `--coalesce SECONDS` | 0.8 | Window for merging changes into one utterance |
+| `--voice NAME` | system | `say(1)` voice, for example `Daniel` |
+| `--no-speak` | off | Run silent |
+| `--no-mdns` | off | Skip the mDNS browse |
+| `--refresh-names` | off | Re-resolve every name instead of trusting the cache |
+| `--log PATH` | — | Append state changes to a CSV file |
+
+A round waits for its slowest host, so a large `--timeout` pushes the real gap between
+rounds above `--interval`.
+
+### Why the timeout is 1200ms
+
+A host in 802.11 power save wakes on the DTIM cycle, which at a 102.4ms beacon and a DTIM
+of 8 runs to roughly 819ms. Such hosts answer every probe, only late. A shorter timeout
+cuts through the middle of that distribution and reports around 40% loss on a host with
+nothing wrong with it. Lower the value for a wired-only set of hosts, and leave it alone
+where anything runs on battery.
+
+## Failure handling
+
+If `fping` wedges, netwatch abandons the round rather than scoring it. Treating a stalled
+prober as a total outage would announce a network-wide failure into your ear and freeze the
+display on a lie. Skipped rounds appear in the log as `probe stalled`.
+
+Names arrive from other machines on the network, so netwatch strips control characters from
+every name before printing, speaking, logging, or caching it.
+
+On SIGTERM or SIGHUP the display unwinds properly and restores the terminal.
