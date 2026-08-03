@@ -579,8 +579,18 @@ def name_text(h: Host, full: bool) -> Text:
     return Text.assemble(h.short, (h.label[len(h.short):], "dim"))
 
 
+
+def event_text(e: Event, full_names: bool) -> Text:
+    if e.host is None:
+        return Text.assemble(("  ! ", "yellow"), e.stamp, "  probe stalled — round skipped",
+                             no_wrap=True, overflow="ellipsis")
+    return Text.assemble(("  ▲ " if e.up else "  ▼ ", "green" if e.up else "red"),
+                         e.stamp, "  ", name_text(e.host, full_names),
+                         " up" if e.up else " down",
+                         no_wrap=True, overflow="ellipsis")
+
 def frame(hosts: list[Host], started: float, speaking: bool | None, full_names: bool,
-          events: deque[Event]) -> Group:
+          keys: bool, events: deque[Event]) -> Group:
     """One whole-screen renderable. Live crops it to the window, so it cannot scroll.
 
     `speaking` is None when no TTS binary was found, which is not the same as speech
@@ -620,12 +630,15 @@ def frame(hosts: list[Host], started: float, speaking: bool | None, full_names: 
             Text(h.history[-24:], style="dim"),
         )
 
-    # No bracketed hint when there is no TTS binary: advertising a key that cannot do
-    # anything is worse than not advertising it.
-    speech = "speech n/a" if speaking is None else f"[s]peech {'on' if speaking else 'off'}"
+    # No bracketed hint for a key that cannot do anything: no TTS binary to switch on,
+    # or no keyboard at all because stdin is a pipe or this is a background job.
+    def hint(key: str, rest: str) -> str:
+        return f"[{key}]{rest}" if keys else key + rest
+
+    speech = "speech n/a" if speaking is None else hint("s", f"peech {'on' if speaking else 'off'}")
     head = Text.assemble(
         "netwatch · ", f"{len(hosts)} hosts", " · up ", human(now - started),
-        " · ", speech, " · ", f"[n]ames {'full' if full_names else 'short'}",
+        " · ", speech, " · ", hint("n", f"ames {'full' if full_names else 'short'}"),
         " · ", "fping" if HAS_FPING else "ping", " · ctrl-c to quit",
         no_wrap=True, overflow="ellipsis",
     )
@@ -636,36 +649,69 @@ def frame(hosts: list[Host], started: float, speaking: bool | None, full_names: 
     return Group(*parts)
 
 
-def event_text(e: Event, full_names: bool) -> Text:
-    if e.host is None:
-        return Text.assemble(("  ! ", "yellow"), e.stamp, "  probe stalled — round skipped",
-                             no_wrap=True, overflow="ellipsis")
-    return Text.assemble(("  ▲ " if e.up else "  ▼ ", "green" if e.up else "red"),
-                         e.stamp, "  ", name_text(e.host, full_names),
-                         " up" if e.up else " down",
-                         no_wrap=True, overflow="ellipsis")
-
 
 # ──────────────────────────────────────────────────────────────────── main ──
+
+def set_modes(fd: int, modes: list) -> None:
+    """tcsetattr, without being stopped for doing it from a background job.
+
+    Changing terminal modes from outside the foreground process group earns the whole
+    process a SIGTTOU, and the default action for that is to stop. On the way out we
+    may well have been backgrounded since we started, so the restore has to be immune
+    to it too — otherwise the program freezes at exit with the terminal still in cbreak.
+    """
+    prev = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, modes)
+    finally:
+        signal.signal(signal.SIGTTOU, prev)
+
 
 @contextlib.contextmanager
 def cbreak_keys():
     """Deliver single keypresses unbuffered, and put the terminal back on the way out.
 
     cbreak rather than raw, so ISIG survives and ctrl-c still interrupts. Yields None
-    when stdin is not a terminal (a pipeline, or output redirected in a script), in
-    which case there are no keys to read and the display runs as before.
+    when there is no keyboard to read: stdin is not a terminal (a pipeline, or output
+    redirected in a script), or this is a background job, which has no business taking
+    keystrokes away from whatever is in the foreground. The display runs either way.
     """
     if not sys.stdin.isatty():
         yield None
         return
     fd = sys.stdin.fileno()
+    try:
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            yield None
+            return
+    except OSError:
+        yield None
+        return
+
     saved = termios.tcgetattr(fd)
     tty.setcbreak(fd)
+    cbreak = termios.tcgetattr(fd)
+
+    # ctrl-z would otherwise hand the shell back a terminal with echo off and no line
+    # editing, which is the same "now run reset(1)" hole the SIGTERM/SIGHUP handling
+    # in run() exists to close.
+    def suspend(_sig, _frame) -> None:
+        set_modes(fd, saved)
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTSTP)
+
+    def resume(_sig, _frame) -> None:
+        set_modes(fd, cbreak)
+        signal.signal(signal.SIGTSTP, suspend)
+
+    old_tstp = signal.signal(signal.SIGTSTP, suspend)
+    old_cont = signal.signal(signal.SIGCONT, resume)
     try:
         yield fd
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        signal.signal(signal.SIGTSTP, old_tstp)
+        signal.signal(signal.SIGCONT, old_cont)
+        set_modes(fd, saved)
 
 
 async def run(hosts: list[Host], args: argparse.Namespace) -> None:
@@ -677,19 +723,28 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     say = speech_cmd(args.voice)
     if not args.no_speak and say is None:
         print("no TTS binary found (say/spd-say/espeak) — running silent", file=sys.stderr)
-    speaking = say is not None and not args.no_speak
+    speaking = not args.no_speak
     full_names = args.full_names
+    keys_live = False               # set once cbreak_keys says there is a keyboard
 
     logf = open(args.log, "a", buffering=1) if args.log else None
 
     live = Live(refresh_per_second=4, screen=True)
 
     def repaint() -> None:
-        live.update(frame(hosts, started, speaking if say else None, full_names, events))
+        live.update(frame(hosts, started, speaking if say else None, full_names,
+                          keys_live, events))
 
     def on_key(fd: int) -> None:
         nonlocal speaking, full_names
-        for ch in os.read(fd, 16).decode("utf-8", "replace"):
+        try:
+            data = os.read(fd, 16)
+        except OSError:                 # tty hung up; a readable-forever fd would spin
+            data = b""
+        if not data:
+            asyncio.get_running_loop().remove_reader(fd)
+            return
+        for ch in data.decode("utf-8", "replace"):
             if ch in "sS" and say:
                 speaking = not speaking
             elif ch in "nN":
@@ -767,6 +822,7 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
         # cbreak_keys is nested inside Live so its termios restore runs first, before
         # Live gives the alternate screen back.
         with live, cbreak_keys() as keyfd:
+            keys_live = keyfd is not None
             work = asyncio.gather(poller(), coalescer(), speaker())
             # A context manager unwinds on exceptions, not on signals. SIGHUP is what a
             # closing terminal window sends and SIGTERM what `pkill` sends; without these
