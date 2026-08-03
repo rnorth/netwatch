@@ -11,11 +11,11 @@ each host as it goes down or comes back.
 ```
 netwatch  ·  4 hosts  ·  up 4m18s  ·  speech on  ·  fping  ·  ctrl-c to quit
 
-HOST                     IP                   RTT         FOR    LOSS  RECENT
-● loft-ap                192.168.1.42       3.1ms      1h02m      0%  ▀▀▀▀▀▀▀▀▀▀▀▀
-● nas                    192.168.1.10       0.9ms      1h02m      0%  ▀▀▀▀▀▀▀▀▀▀▀▀
-● cam-1                192.168.1.59      14.2ms      1h02m      2%  ▀▀▀▀▁▀▀▀▀▀▀▀
-● garage-cam             192.168.1.87           —         8s     31%  ▁▁▁▁▁▁▁▁▁▁▁▁
+HOST         IP                   RTT        FOR   LOSS RECENT
+● garage-cam 192.168.1.87           —         8s    31% ▁▁▁▁▁▁▁▁▁▁▁▁
+● cam-1      192.168.1.59      14.2ms      1h02m     2% ▀▀▀▀▁▀▀▀▀▀▀▀
+● loft-ap    192.168.1.42       3.1ms      1h02m     0% ▀▀▀▀▀▀▀▀▀▀▀▀
+● nas        192.168.1.10       0.9ms      1h02m     0% ▀▀▀▀▀▀▀▀▀▀▀▀
 
 ── log ──
   ▼ 21:14:02  garage-cam down
