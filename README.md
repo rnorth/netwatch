@@ -21,19 +21,42 @@ HOST                     IP                   RTT         FOR    LOSS  RECENT
   ▼ 21:14:02  garage-cam down
 ```
 
-## Requirements
+## Run it
 
-- Python 3.10 or later
+netwatch needs only [uv](https://docs.astral.sh/uv/). Run it straight from GitHub, with no
+clone and no install step:
+
+```
+uv run https://raw.githubusercontent.com/rnorth/netwatch/main/netwatch
+```
+
+uv reads the inline dependency block in the script and installs `dnspython`, `rich`, and
+`zeroconf` into its own cache on the first run. Later runs reuse that cache and start in
+under a second.
+
+### Installing it locally
+
+Running from a URL fetches the script every time. Keep a local copy for repeat use, or to
+edit it:
+
+1. Clone this repository.
+2. Make the script executable: `chmod +x netwatch`.
+3. Link it onto your PATH: `ln -s "$PWD/netwatch" ~/bin/netwatch`.
+
+Edit the file in the repository rather than through the symlink. `./netwatch` and
+`netwatch` (once linked) both still go through `uv run`, by way of the script's shebang.
+
+### Without uv
+
 - `ping`, or `fping` for lighter probing
+- Python 3.10 or later, with `rich` and `dnspython` installed by hand
+  (`pip install rich dnspython`)
 - A speech binary: `say` on macOS, `spd-say` or `espeak` on Linux
 
-[uv](https://docs.astral.sh/uv/) is the recommended way to run netwatch. uv reads the
-inline dependency block in the script and installs `dnspython`, `rich`, and `zeroconf` on
-the first run. Under a bare `python3`, install `rich` and `dnspython` yourself. `zeroconf`
-stays optional, and without it, hosts that announce themselves only over mDNS show as bare
-addresses.
+`zeroconf` stays optional either way. Without it, hosts that announce themselves only over
+mDNS show as bare addresses.
 
-Two optional tools improve the experience:
+Two optional tools improve the experience regardless of how netwatch runs:
 
 ```
 brew install fping fzf
@@ -42,15 +65,14 @@ brew install fping fzf
 `fping` replaces one `ping` process per host with a single process for the whole round.
 `fzf` gives a better multi-select in `--pick` mode.
 
-## Install
-
-1. Clone this repository.
-2. Make the script executable: `chmod +x netwatch`.
-3. Link it onto your PATH: `ln -s "$PWD/netwatch" ~/bin/netwatch`.
-
-Edit the file in the repository rather than through the symlink.
-
 ## Use
+
+The examples below show `netwatch`, for a local install. Running from the URL takes the
+same arguments after the script path:
+
+```
+uv run https://raw.githubusercontent.com/rnorth/netwatch/main/netwatch --pick
+```
 
 ```
 netwatch                     # watch every host that answers
