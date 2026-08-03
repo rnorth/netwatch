@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import ipaddress
 import json
 import os
@@ -44,7 +45,9 @@ import signal
 import socket
 import subprocess
 import sys
+import termios
 import time
+import tty
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -536,8 +539,13 @@ def human(seconds: float) -> str:
     return f"{s // 3600}h{(s % 3600) // 60:02d}m"
 
 
-def frame(hosts: list[Host], started: float, speaking: bool, events: deque[Text]) -> Group:
-    """One whole-screen renderable. Live crops it to the window, so it cannot scroll."""
+def frame(hosts: list[Host], started: float, speaking: bool | None,
+          events: deque[Text]) -> Group:
+    """One whole-screen renderable. Live crops it to the window, so it cannot scroll.
+
+    `speaking` is None when no TTS binary was found, which is not the same as speech
+    being switched off: one is a choice you can reverse with a keypress, the other isn't.
+    """
     now = time.time()
 
     # Every column crops rather than wraps. A wrapped cell would silently cost a second
@@ -574,10 +582,12 @@ def frame(hosts: list[Host], started: float, speaking: bool, events: deque[Text]
             Text(h.history[-24:], style="dim"),
         )
 
+    # No bracketed hint when there is no TTS binary: advertising a key that cannot do
+    # anything is worse than not advertising it.
+    speech = "speech n/a" if speaking is None else f"[s]peech {'on' if speaking else 'off'}"
     head = Text.assemble(
-        "netwatch  ·  ", f"{len(hosts)} hosts", "  ·  up ", human(now - started),
-        "  ·  ", "speech on" if speaking else "speech off",
-        "  ·  ", "fping" if HAS_FPING else "ping", "  ·  ctrl-c to quit",
+        "netwatch · ", f"{len(hosts)} hosts", " · up ", human(now - started),
+        " · ", speech, " · ", "fping" if HAS_FPING else "ping", " · ctrl-c to quit",
         no_wrap=True, overflow="ellipsis",
     )
     parts: list = [head, "", table]
@@ -588,21 +598,50 @@ def frame(hosts: list[Host], started: float, speaking: bool, events: deque[Text]
 
 # ──────────────────────────────────────────────────────────────────── main ──
 
+@contextlib.contextmanager
+def cbreak_keys():
+    """Deliver single keypresses unbuffered, and put the terminal back on the way out.
+
+    cbreak rather than raw, so ISIG survives and ctrl-c still interrupts. Yields None
+    when stdin is not a terminal (a pipeline, or output redirected in a script), in
+    which case there are no keys to read and the display runs as before.
+    """
+    if not sys.stdin.isatty():
+        yield None
+        return
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    try:
+        yield fd
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
 async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     started = time.time()
     events: deque[Text] = deque(maxlen=EVENT_LOG_LEN)
     changes: asyncio.Queue[tuple[Host, bool]] = asyncio.Queue()
     utterances: asyncio.Queue[tuple[float, str]] = asyncio.Queue()
-    say = speech_cmd(args.voice) if not args.no_speak else None
+    # Resolved even under --no-speak, because `s` can turn speech on later.
+    say = speech_cmd(args.voice)
     if not args.no_speak and say is None:
         print("no TTS binary found (say/spd-say/espeak) — running silent", file=sys.stderr)
+    speaking = say is not None and not args.no_speak
 
     logf = open(args.log, "a", buffering=1) if args.log else None
 
     live = Live(refresh_per_second=4, screen=True)
 
     def repaint() -> None:
-        live.update(frame(hosts, started, say is not None, events))
+        live.update(frame(hosts, started, speaking if say else None, events))
+
+    def on_key(fd: int) -> None:
+        nonlocal speaking
+        for ch in os.read(fd, 16).decode("utf-8", "replace"):
+            if ch in "sS" and say:
+                speaking = not speaking
+        repaint()
 
     async def speaker() -> None:
         while True:
@@ -610,7 +649,7 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
             # Speech is serialised, so a burst of changes builds a backlog. Reading out
             # a stale one describes a network that has already moved on — worse than
             # silence when you're stood at the panel acting on what you hear.
-            if say and time.monotonic() - queued < STALE_SPEECH:
+            if say and speaking and time.monotonic() - queued < STALE_SPEECH:
                 p = await asyncio.create_subprocess_exec(*say, text)
                 await p.wait()          # serialised: never talks over itself
 
@@ -676,7 +715,9 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     # hosts you watch or however small you drag the terminal. Its own refresh ticker
     # picks resizes up within ~250ms, which is why there is no SIGWINCH handling here.
     try:
-        with live:
+        # cbreak_keys is nested inside Live so its termios restore runs first, before
+        # Live gives the alternate screen back.
+        with live, cbreak_keys() as keyfd:
             work = asyncio.gather(poller(), coalescer(), speaker())
             # A context manager unwinds on exceptions, not on signals. SIGHUP is what a
             # closing terminal window sends and SIGTERM what `pkill` sends; without these
@@ -685,7 +726,13 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGTERM, signal.SIGHUP):
                 loop.add_signal_handler(sig, work.cancel)
-            await work
+            if keyfd is not None:
+                loop.add_reader(keyfd, on_key, keyfd)
+            try:
+                await work
+            finally:
+                if keyfd is not None:
+                    loop.remove_reader(keyfd)
     except asyncio.CancelledError:
         pass
     finally:
@@ -715,7 +762,8 @@ def main() -> None:
     ap.add_argument("--coalesce", type=float, default=0.8,
                     help="window for merging simultaneous changes into one utterance")
     ap.add_argument("--voice", help="say(1) voice, e.g. Daniel")
-    ap.add_argument("--no-speak", action="store_true")
+    ap.add_argument("--no-speak", action="store_true",
+                    help="start silent (press s to turn speech on)")
     ap.add_argument("--no-mdns", action="store_true",
                     help="skip zeroconf browsing (mDNS-only devices then stay unnamed)")
     ap.add_argument("--refresh-names", action="store_true",

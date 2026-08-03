@@ -9,7 +9,7 @@ of the screen. netwatch probes the hosts you select once a second, and speaks th
 each host as it goes down or comes back.
 
 ```
-netwatch  ·  4 hosts  ·  up 4m18s  ·  speech on  ·  fping  ·  ctrl-c to quit
+netwatch · 4 hosts · up 4m18s · [s]peech on · fping · ctrl-c to quit
 
 HOST         IP                   RTT        FOR   LOSS RECENT
 ● garage-cam 192.168.1.87           —         8s    31% ▁▁▁▁▁▁▁▁▁▁▁▁
@@ -83,7 +83,7 @@ netwatch --discover-only     # print the inventory and exit
 
 On startup netwatch sweeps the local /24, reads the ARP table for MAC addresses, and
 resolves names for any address it does not already know. It then takes over the terminal
-with a full-screen display. Press ctrl-c to quit.
+with a full-screen display. Press `s` to toggle speech, and ctrl-c to quit.
 
 Positional arguments are fuzzy filters, matched against both the name and the address of
 every host. A substring match beats a scattered one. Passing several patterns watches the
@@ -116,7 +116,10 @@ If an utterance waits more than 10 seconds behind others, netwatch drops it. Sta
 announcements describe a network that has already moved on, which is worse than silence
 when you are acting on what you hear.
 
-Speech is on by default. To turn it off, pass `--no-speak`.
+Speech is on by default. Press `s` to toggle it while netwatch runs. The header shows the
+current state, as `[s]peech on` or `[s]peech off`. To start silent, pass `--no-speak`.
+
+When no speech binary is installed, the header reads `speech n/a` and `s` does nothing.
 
 ### Names
 
@@ -167,7 +170,7 @@ run.
 | `--up-after N` | 1 | Consecutive hits that mark a host up |
 | `--coalesce SECONDS` | 0.8 | Window for merging changes into one utterance |
 | `--voice NAME` | system | `say(1)` voice, for example `Daniel` |
-| `--no-speak` | off | Run silent |
+| `--no-speak` | off | Start silent (`s` still turns speech on) |
 | `--no-mdns` | off | Skip the mDNS browse |
 | `--refresh-names` | off | Re-resolve every name instead of trusting the cache |
 | `--log PATH` | — | Append state changes to a CSV file |
