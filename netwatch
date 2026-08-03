@@ -544,11 +544,14 @@ def phrase(changes: list[tuple[Host, bool]], full_names: bool) -> str:
             return f"{', '.join(names[:-1])} and {names[-1]} are {verb}"
         return f"{n} hosts are {verb}: {', '.join(names[:3])} and {n - 3} others"
 
-    seen: dict[str, bool] = {}
-    for h, up in changes:                      # last state wins if one host flaps
-        seen[h.spoken(full_names)] = up
-    down = [n for n, up in seen.items() if not up]
-    up = [n for n, up in seen.items() if up]
+    # Keyed by address, not by name: in short-name mode two hosts can share a spoken
+    # name (nas.fritz.box and nas.local are often the same box on two interfaces), and
+    # keying by name would silently merge them and drop one of the two announcements.
+    seen: dict[str, tuple[Host, bool]] = {}
+    for h, alive in changes:                   # last state wins if one host flaps
+        seen[h.ip] = (h, alive)
+    down = [h.spoken(full_names) for h, alive in seen.values() if not alive]
+    up = [h.spoken(full_names) for h, alive in seen.values() if alive]
     bits = []
     if down:
         bits.append(clause(down, "down"))
@@ -872,7 +875,7 @@ def main() -> None:
     ap.add_argument("--no-mdns", action="store_true",
                     help="skip zeroconf browsing (mDNS-only devices then stay unnamed)")
     ap.add_argument("--full-names", action="store_true",
-                    help="show and speak whole hostnames, not just the first label")
+                    help="start with whole hostnames (press n to toggle)")
     ap.add_argument("--refresh-names", action="store_true",
                     help="re-resolve every name instead of trusting the cache")
     ap.add_argument("--log", help="append events to CSV (handy for labelling ports)")
