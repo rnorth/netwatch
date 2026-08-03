@@ -9,13 +9,13 @@ of the screen. netwatch probes the hosts you select once a second, and speaks th
 each host as it goes down or comes back.
 
 ```
-netwatch · 4 hosts · up 4m18s · [s]peech on · fping · ctrl-c to quit
+netwatch · 4 hosts · up 4m18s · [s]peech on · [n]ames short · fping · ctrl-c to quit
 
-HOST         IP                   RTT        FOR   LOSS RECENT
-● garage-cam 192.168.1.87           —         8s    31% ▁▁▁▁▁▁▁▁▁▁▁▁
-● cam-1      192.168.1.59      14.2ms      1h02m     2% ▀▀▀▀▁▀▀▀▀▀▀▀
-● loft-ap    192.168.1.42       3.1ms      1h02m     0% ▀▀▀▀▀▀▀▀▀▀▀▀
-● nas        192.168.1.10       0.9ms      1h02m     0% ▀▀▀▀▀▀▀▀▀▀▀▀
+HOST            IP                   RTT        FOR   LOSS RECENT
+● garage-cam    192.168.1.87           —         8s    31% ▁▁▁▁▁▁▁▁▁▁▁▁
+● cam-1         192.168.1.59      14.2ms      1h02m     2% ▀▀▀▀▁▀▀▀▀▀▀▀
+● loft-ap       192.168.1.42       3.1ms      1h02m     0% ▀▀▀▀▀▀▀▀▀▀▀▀
+● nas.fritz.box 192.168.1.10       0.9ms      1h02m     0% ▀▀▀▀▀▀▀▀▀▀▀▀
 
 ── log ──
   ▼ 21:14:02  garage-cam down
@@ -83,7 +83,8 @@ netwatch --discover-only     # print the inventory and exit
 
 On startup netwatch sweeps the local /24, reads the ARP table for MAC addresses, and
 resolves names for any address it does not already know. It then takes over the terminal
-with a full-screen display. Press `s` to toggle speech, and ctrl-c to quit.
+with a full-screen display. Press `s` to toggle speech, `n` to toggle full names, and
+ctrl-c to quit.
 
 Positional arguments are fuzzy filters, matched against both the name and the address of
 every host. A substring match beats a scattered one. Passing several patterns watches the
@@ -94,7 +95,7 @@ union of their matches.
 | Column | Meaning |
 | --- | --- |
 | `●` | Green for up, red for down, grey until the state is established |
-| `HOST` | Name, or the address for an unnamed host |
+| `HOST` | Name, or the address for an unnamed host. The domain part is dimmed |
 | `RTT` | Round-trip time of the last successful probe |
 | `FOR` | Time in the current state. `never seen` marks a host that answered the startup sweep and nothing since |
 | `LOSS` | Percentage of probes lost since startup |
@@ -140,6 +141,16 @@ If DHCP moves an address to a different MAC, the cached name for that address is
 
 To re-resolve every name, run `netwatch --refresh-names`.
 
+### Short names
+
+Every host on one network shares a domain, so netwatch speaks only the first label of a
+dotted name: `nas.fritz.box` is announced as "nas is down". The table still prints the
+whole name, with the domain dimmed. Addresses and single-label names are untouched.
+
+To see and hear whole names, press `n` or pass `--full-names`. The header shows which
+mode is active, as `[n]ames short` or `[n]ames full`. The `--log` file always records the
+whole name.
+
 ## Configuration
 
 Aliases and the name cache live in `~/.netwatch.json`.
@@ -172,6 +183,7 @@ run.
 | `--voice NAME` | system | `say(1)` voice, for example `Daniel` |
 | `--no-speak` | off | Start silent (`s` still turns speech on) |
 | `--no-mdns` | off | Skip the mDNS browse |
+| `--full-names` | off | Show and speak whole hostnames, not just the first label |
 | `--refresh-names` | off | Re-resolve every name instead of trusting the cache |
 | `--log PATH` | — | Append state changes to a CSV file |
 

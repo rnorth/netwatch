@@ -111,13 +111,42 @@ class Host:
         return self.name or self.ip
 
     @property
-    def spoken(self) -> str:
-        base = self.name or self.ip
+    def short(self) -> str:
+        """The first label of a dotted name, e.g. nas for nas.fritz.box.
+
+        The domain is the same for every host on the network, so it carries no
+        information and costs a second of speech per announcement. Single-label names
+        and addresses come back unchanged: an unnamed host already renders as its
+        address through `label`, and the guard below catches an address that somehow
+        arrived in the name field. IPv6 has no dots to split on.
+        """
+        if not self.name:
+            return self.ip
+        try:
+            ipaddress.ip_address(self.name)
+        except ValueError:
+            return self.name.split(".", 1)[0] or self.name
+        return self.name
+
+    def spoken(self, full: bool) -> str:
+        base = self.label if full else self.short
         if base == self.ip:
             return "host " + " dot ".join(base.split(".")[-2:])
         base = re.sub(r"\.local\.?$", "", base)
         base = re.sub(r"[-_.]+", " ", base)
         return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", base).strip()
+
+
+@dataclass
+class Event:
+    """One line of the on-screen log.
+
+    Kept as data rather than finished Text so that toggling the name style restyles
+    the whole log, instead of leaving it disagreeing with the table above it.
+    """
+    stamp: str
+    host: Host | None = None        # None = the round was skipped, no host involved
+    up: bool = False
 
 
 # ───────────────────────────────────────────────────────────── discovery ──
@@ -505,7 +534,7 @@ def speech_cmd(voice: str | None) -> list[str] | None:
     return None
 
 
-def phrase(changes: list[tuple[Host, bool]]) -> str:
+def phrase(changes: list[tuple[Host, bool]], full_names: bool) -> str:
     """One utterance covering everything that changed in this window."""
     def clause(names: list[str], verb: str) -> str:
         n = len(names)
@@ -517,7 +546,7 @@ def phrase(changes: list[tuple[Host, bool]]) -> str:
 
     seen: dict[str, bool] = {}
     for h, up in changes:                      # last state wins if one host flaps
-        seen[h.spoken] = up
+        seen[h.spoken(full_names)] = up
     down = [n for n, up in seen.items() if not up]
     up = [n for n, up in seen.items() if up]
     bits = []
@@ -539,8 +568,19 @@ def human(seconds: float) -> str:
     return f"{s // 3600}h{(s % 3600) // 60:02d}m"
 
 
-def frame(hosts: list[Host], started: float, speaking: bool | None,
-          events: deque[Text]) -> Group:
+def name_text(h: Host, full: bool) -> Text:
+    """The host's name, with the domain dimmed rather than dropped in short mode.
+
+    Text(), never markup: a name off the network could contain square brackets that
+    Rich would otherwise read as style tags.
+    """
+    if full or h.short == h.label:
+        return Text(h.label)
+    return Text.assemble(h.short, (h.label[len(h.short):], "dim"))
+
+
+def frame(hosts: list[Host], started: float, speaking: bool | None, full_names: bool,
+          events: deque[Event]) -> Group:
     """One whole-screen renderable. Live crops it to the window, so it cannot scroll.
 
     `speaking` is None when no TTS binary was found, which is not the same as speech
@@ -572,9 +612,7 @@ def frame(hosts: list[Host], started: float, speaking: bool | None,
             dur = human(now - h.last_change) if h.last_change else "—"
         loss = f"{100 * (h.sent - h.recv) / h.sent:.0f}%" if h.sent else "—"
         table.add_row(
-            # Text(), never markup: a name off the network could otherwise contain
-            # square brackets that Rich would read as style tags.
-            Text.assemble(dot, " ", h.label),
+            Text.assemble(dot, " ", name_text(h, full_names)),
             Text(h.ip),
             Text(rtt),
             Text(dur),
@@ -587,13 +625,25 @@ def frame(hosts: list[Host], started: float, speaking: bool | None,
     speech = "speech n/a" if speaking is None else f"[s]peech {'on' if speaking else 'off'}"
     head = Text.assemble(
         "netwatch · ", f"{len(hosts)} hosts", " · up ", human(now - started),
-        " · ", speech, " · ", "fping" if HAS_FPING else "ping", " · ctrl-c to quit",
+        " · ", speech, " · ", f"[n]ames {'full' if full_names else 'short'}",
+        " · ", "fping" if HAS_FPING else "ping", " · ctrl-c to quit",
         no_wrap=True, overflow="ellipsis",
     )
     parts: list = [head, "", table]
     if events:
-        parts += ["", Text("── log ──", style="dim"), *list(events)[-8:]]
+        parts += ["", Text("── log ──", style="dim"),
+                  *(event_text(e, full_names) for e in list(events)[-8:])]
     return Group(*parts)
+
+
+def event_text(e: Event, full_names: bool) -> Text:
+    if e.host is None:
+        return Text.assemble(("  ! ", "yellow"), e.stamp, "  probe stalled — round skipped",
+                             no_wrap=True, overflow="ellipsis")
+    return Text.assemble(("  ▲ " if e.up else "  ▼ ", "green" if e.up else "red"),
+                         e.stamp, "  ", name_text(e.host, full_names),
+                         " up" if e.up else " down",
+                         no_wrap=True, overflow="ellipsis")
 
 
 # ──────────────────────────────────────────────────────────────────── main ──
@@ -620,7 +670,7 @@ def cbreak_keys():
 
 async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     started = time.time()
-    events: deque[Text] = deque(maxlen=EVENT_LOG_LEN)
+    events: deque[Event] = deque(maxlen=EVENT_LOG_LEN)
     changes: asyncio.Queue[tuple[Host, bool]] = asyncio.Queue()
     utterances: asyncio.Queue[tuple[float, str]] = asyncio.Queue()
     # Resolved even under --no-speak, because `s` can turn speech on later.
@@ -628,19 +678,22 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     if not args.no_speak and say is None:
         print("no TTS binary found (say/spd-say/espeak) — running silent", file=sys.stderr)
     speaking = say is not None and not args.no_speak
+    full_names = args.full_names
 
     logf = open(args.log, "a", buffering=1) if args.log else None
 
     live = Live(refresh_per_second=4, screen=True)
 
     def repaint() -> None:
-        live.update(frame(hosts, started, speaking if say else None, events))
+        live.update(frame(hosts, started, speaking if say else None, full_names, events))
 
     def on_key(fd: int) -> None:
-        nonlocal speaking
+        nonlocal speaking, full_names
         for ch in os.read(fd, 16).decode("utf-8", "replace"):
             if ch in "sS" and say:
                 speaking = not speaking
+            elif ch in "nN":
+                full_names = not full_names
         repaint()
 
     async def speaker() -> None:
@@ -662,16 +715,14 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
                     batch.append(await asyncio.wait_for(changes.get(), rem))
                 except asyncio.TimeoutError:
                     break
-            await utterances.put((time.monotonic(), phrase(batch)))
+            await utterances.put((time.monotonic(), phrase(batch, full_names)))
 
     async def poller() -> None:
         while True:
             t0 = time.time()
             results = await probe(hosts, args.timeout)
             if results is None:
-                events.append(Text.assemble(("  ! ", "yellow"), time.strftime("%H:%M:%S"),
-                                            "  probe stalled — round skipped",
-                                            no_wrap=True, overflow="ellipsis"))
+                events.append(Event(time.strftime("%H:%M:%S")))
                 repaint()
                 await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))
                 continue
@@ -694,16 +745,14 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
                     h.up, h.last_change = False, time.time()
                     await changes.put((h, False))
                     stamp = time.strftime("%H:%M:%S")
-                    events.append(Text.assemble(("  ▼ ", "red"), stamp, "  ", h.label, " down",
-                                                no_wrap=True, overflow="ellipsis"))
+                    events.append(Event(stamp, h, up=False))
                     if logf:
                         logf.write(f"{stamp},{h.ip},{h.label},down\n")
                 elif h.up is False and h.ok_streak >= args.up_after:
                     h.up, h.last_change = True, time.time()
                     await changes.put((h, True))
                     stamp = time.strftime("%H:%M:%S")
-                    events.append(Text.assemble(("  ▲ ", "green"), stamp, "  ", h.label, " up",
-                                                no_wrap=True, overflow="ellipsis"))
+                    events.append(Event(stamp, h, up=True))
                     if logf:
                         logf.write(f"{stamp},{h.ip},{h.label},up\n")
 
@@ -766,6 +815,8 @@ def main() -> None:
                     help="start silent (press s to turn speech on)")
     ap.add_argument("--no-mdns", action="store_true",
                     help="skip zeroconf browsing (mDNS-only devices then stay unnamed)")
+    ap.add_argument("--full-names", action="store_true",
+                    help="show and speak whole hostnames, not just the first label")
     ap.add_argument("--refresh-names", action="store_true",
                     help="re-resolve every name instead of trusting the cache")
     ap.add_argument("--log", help="append events to CSV (handy for labelling ports)")
