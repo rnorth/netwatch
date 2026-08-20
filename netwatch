@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import csv
 import ipaddress
 import json
 import os
@@ -749,6 +750,30 @@ def frame(hosts: list[Host], started: float, speaking: bool | None, full_names: 
 
 
 
+# ────────────────────────────────────────────────────────────────── csv log ──
+
+def spreadsheet_safe(name: str) -> str:
+    """Defuse a name that a spreadsheet would treat as a formula rather than text.
+
+    The CSV writer handles commas and quotes, but quoting is not what makes `=1+1` or
+    `@SUM(A:A)` dangerous — Excel and Numbers evaluate a cell that opens with =, +, - or
+    @ however it was quoted, and one of these names came off the network from a machine
+    nobody here controls. A leading apostrophe is the convention both understand for
+    "this is text", and it is invisible in the cell. `safe` has already removed the
+    control characters that are the other half of this trick.
+    """
+    return "'" + name if name.startswith(("=", "+", "-", "@")) else name
+
+
+def log_row(stamp: str, h: Host, state: str) -> list[str]:
+    """One event as CSV fields, for a writer to quote.
+
+    Built here rather than inline at the two call sites so that the up and down rows
+    cannot drift apart, and so the escaping has somewhere to be tested.
+    """
+    return [stamp, h.ip, spreadsheet_safe(h.label), state]
+
+
 # ──────────────────────────────────────────────────────────────────── main ──
 
 def set_modes(fd: int, modes: list) -> None:
@@ -827,7 +852,8 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
     keys_live = False               # set once cbreak_keys says there is a keyboard
     work: asyncio.Future | None = None      # the gather q cancels
 
-    logf = open(args.log, "a", buffering=1) if args.log else None
+    logf = open(args.log, "a", buffering=1, newline="") if args.log else None
+    logw = csv.writer(logf, lineterminator="\n") if logf else None
 
     live = Live(refresh_per_second=4, screen=True)
 
@@ -909,15 +935,15 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
                     await changes.put((h, False))
                     stamp = time.strftime("%H:%M:%S")
                     events.append(Event(stamp, h, up=False))
-                    if logf:
-                        logf.write(f"{stamp},{h.ip},{h.label},down\n")
+                    if logw:
+                        logw.writerow(log_row(stamp, h, "down"))
                 elif h.up is False and h.ok_streak >= args.up_after:
                     h.up, h.last_change = True, time.time()
                     await changes.put((h, True))
                     stamp = time.strftime("%H:%M:%S")
                     events.append(Event(stamp, h, up=True))
-                    if logf:
-                        logf.write(f"{stamp},{h.ip},{h.label},up\n")
+                    if logw:
+                        logw.writerow(log_row(stamp, h, "up"))
 
             repaint()
             await asyncio.sleep(max(0.0, args.interval - (time.time() - t0)))

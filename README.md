@@ -227,6 +227,11 @@ display on a lie. Skipped rounds appear in the log as `probe stalled`.
 Names arrive from other machines on the network, so netwatch strips control characters from
 every name before printing, speaking, logging, or caching it.
 
+The `--log` file is written through a real CSV writer, so a name containing a comma or a
+quote stays in its own column instead of shifting every column after it. A name that opens
+with `=`, `+`, `-` or `@` is prefixed with an apostrophe: spreadsheets evaluate such a cell
+as a formula however it is quoted, and these names are not ours to trust.
+
 On SIGTERM or SIGHUP the display unwinds properly and restores the terminal.
 
 ## Tests

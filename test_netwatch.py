@@ -18,6 +18,8 @@ a name simply stops splitting, and nobody notices until they hear it. These pin 
 behaviour that matters, including the cases where NOT splitting is the right answer.
 """
 
+import csv
+import io
 import sys
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -122,6 +124,40 @@ def test_hostile_name_is_capped():
     """A PTR record can be a kilobyte of printable text; speech is synchronous."""
     host = nw.Host(ip="192.168.10.25", name="verylongname" * 50)
     assert len(host.spoken(full=False)) <= 64
+
+
+# ────────────────────────────────────────────────────────────────── csv log ──
+
+@pytest.mark.parametrize("name", ["=1+1", "+cmd", "-router", "@SUM(A:A)"])
+def test_formula_names_are_defused(name):
+    """Excel and Numbers evaluate a cell opening with = + - or @, quoted or not."""
+    assert nw.spreadsheet_safe(name).startswith("'")
+
+
+@pytest.mark.parametrize("name", ["nas", "living room", "rbs20-orbi-satellite-1"])
+def test_ordinary_names_are_untouched(name):
+    assert nw.spreadsheet_safe(name) == name
+
+
+@pytest.mark.parametrize("name", [
+    "nas",
+    'quote"inside',
+    "comma,inside",
+    "=HYPERLINK(\"http://evil\",\"click\")",
+])
+def test_log_row_survives_a_round_trip(name):
+    """A hostile name must not become extra columns, whatever it contains.
+
+    This is the whole point of the fix: the old f-string wrote the name raw, so one
+    comma silently shifted every column after it and the log stopped parsing.
+    """
+    host = nw.Host(ip="192.168.10.25", name=name)
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerow(nw.log_row("12:34:56", host, "down"))
+    (row,) = csv.reader(io.StringIO(buf.getvalue()))
+    assert len(row) == 4
+    assert row[0] == "12:34:56" and row[1] == "192.168.10.25" and row[3] == "down"
+    assert row[2].lstrip("'") == name
 
 
 if __name__ == "__main__":
