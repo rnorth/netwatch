@@ -228,3 +228,14 @@ Names arrive from other machines on the network, so netwatch strips control char
 every name before printing, speaking, logging, or caching it.
 
 On SIGTERM or SIGHUP the display unwinds properly and restores the terminal.
+
+## Tests
+
+```
+./test_netwatch.py            # uv resolves deps on first run
+uv run test_netwatch.py -v
+```
+
+They cover the speech path, which is the part with an actual algorithm in it. The word
+list is what will keep changing, and a lexicon regression is silent — a name simply stops
+splitting, and nobody notices until they hear it.
