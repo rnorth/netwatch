@@ -155,6 +155,22 @@ To see and hear whole names, press `n` or pass `--full-names`. The header shows 
 mode is active, as `[n]ames short` or `[n]ames full`. The `--log` file always records the
 whole name.
 
+### Run-together names
+
+`livingroomappletv` read aloud as one word is a noise, not a name. Before speaking,
+netwatch splits a run-together name against a built-in vocabulary of the words home
+networks are named from — rooms, device types, brands — so that one becomes "living room
+apple T V". Hyphens, underscores and camelCase already split, and still do.
+
+The split is all-or-nothing: a name that does not fall apart cleanly into known words is
+spoken exactly as it is, rather than guessed at. So an unknown name is read as it always
+was, never mangled into wrong words.
+
+If netwatch misses a name you care about, add its words to `LEXICON` near the top of the
+speech section — the vocabulary is meant to grow. For a one-off, or for a name no word
+list will ever help with, give the host an alias in `~/.netwatch.json`; aliases go
+through the same splitter, so write one the way you want it read.
+
 ## Configuration
 
 Aliases and the name cache live in `~/.netwatch.json`.

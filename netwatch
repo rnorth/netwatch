@@ -129,12 +129,21 @@ class Host:
         return self.name
 
     def spoken(self, full: bool) -> str:
+        """The name as a speech synthesiser should read it.
+
+        The order matters. Separators become spaces and camelCase is broken up first, so
+        that `pronounce` sees one word per run and only has to deal with the runs that
+        have no separators left to give them away. The cap is on a name learned off the
+        network: a hostile PTR record can be a kilobyte of printable text, and speech is
+        synchronous, so an uncapped name is minutes of talking and a backed-up queue.
+        """
         base = self.label if full else self.short
         if base == self.ip:
             return "host " + " dot ".join(base.split(".")[-2:])
         base = re.sub(r"\.local\.?$", "", base)
         base = re.sub(r"[-_.]+", " ", base)
-        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", base).strip()
+        base = re.sub(r"(?<=[a-z]{2})(?=[A-Z])", " ", base).strip()
+        return pronounce(base[:64])
 
 
 @dataclass
@@ -524,6 +533,92 @@ async def probe_one(ip: str, timeout_ms: int) -> tuple[str, float | None]:
 
 # ───────────────────────────────────────────────────────────────── speech ──
 
+# Hostnames arrive as one lowercase run — livingroomappletv — and a speech synthesiser
+# reads that as one nonsense word. Splitting needs a vocabulary, and a general English
+# dictionary is the wrong one: it happily finds "na" + "s" in nas. This is the vocabulary
+# home networks are actually named from, so a run either falls apart into these words or
+# is left exactly as it came. Breadth costs almost nothing here — all-or-nothing coverage
+# means an unused word can never mangle a name, only fail to help — so a device you have
+# never owned is still worth listing for whoever runs this on their own network.
+LEXICON = frozenset("""
+living room bed bedroom kitchen bath bathroom hall hallway landing loft attic
+basement cellar garage garden shed office study lounge dining porch conservatory
+front back left right side top bottom upstairs downstairs spare guest kids nursery
+utility desk deck patio laundry bar tub pool games play
+apple tv google home nest hue sonos echo dot alexa roku fire stick chromecast
+shield xbox playstation switch wii kindle ipad iphone ipod mac book air pro
+mini studio imac watch airport express extreme capsule time machine
+nas synology qnap drobo unraid truenas plex jellyfin emby proxmox docker host
+router modem hub bridge repeater extender mesh access point wifi ap orbi eero unifi
+ubiquiti netgear asus tplink deco velop
+printer scanner camera cam doorbell lock thermostat sensor plug socket light
+lamp strip speaker amp receiver tuner clock radio phone pad laptop desktop
+sound bar jbl bose sub woofer hifi
+server pi hole zero raspberry node gateway fritz nuc tiny micro
+motion door window smoke water leak alarm panel tablet display screen monitor nvr
+ring blink wyze eufy tapo shelly sonoff tasmota esp bot zigbee
+assistant hass
+laser inkjet epson canon brother hp dell lenovo acer sony samsung
+box dvr freeview freesat sky virgin
+old new main backup test dev prod temp work spare
+one two three four five six seven eight nine ten
+""".split())
+
+# A handful of tokens that are initialisms, not words. Only worth listing where the
+# synthesiser guesses wrong: "tv" becomes "tuv", and "pi" rhymes with "tea". A word here
+# that is missing from LEXICON would work on a name that is nothing but that word and
+# silently do nothing inside a longer one, so the two are kept in step.
+SAY_AS = {"tv": "T V", "ap": "A P", "pi": "pie", "hp": "H P", "esp": "E S P"}
+assert set(SAY_AS) <= LEXICON, f"SAY_AS not in LEXICON: {set(SAY_AS) - LEXICON}"
+
+# Longest run worth trying to split, matching the limit DNS puts on one label. An alias
+# out of ~/.netwatch.json has no such limit, and the splitter below is cubic in the worst
+# case (an all-digit run, where every substring is a valid piece), so without a bound a
+# silly name would stall the display and the probes — segment runs on the event loop.
+# At 63 the worst case is a quarter of a million operations, which is microseconds.
+MAX_RUN = 63
+
+
+def segment(run: str) -> list[str] | None:
+    """Split a lowercase run into LEXICON words, or None if it does not split cleanly.
+
+    Fewest words wins, so "bedroom" stays whole instead of becoming "bed room"; between
+    two splits of the same length the first one found wins, which is arbitrary but stable.
+    Digit groups count as words of their own, which covers the appletv2 and pi3 school of
+    naming. Partial coverage is no coverage: half a name spoken as words and half as a
+    blob is worse than the blob, so anything unrecognised comes back None.
+    """
+    n = len(run)
+    if n > MAX_RUN:
+        return None
+    best: list[list[str] | None] = [[]] + [None] * n
+    for i in range(1, n + 1):
+        for j in range(i):
+            if best[j] is None:
+                continue
+            piece = run[j:i]
+            if piece not in LEXICON and not piece.isdigit():
+                continue
+            cand = best[j] + [piece]
+            if best[i] is None or len(cand) < len(best[i]):
+                best[i] = cand
+    return best[n]
+
+
+def pronounce(text: str) -> str:
+    """Word-split any run the lexicon recognises, and spell out known initialisms.
+
+    Expects text whose separators have already become spaces — it splits on whitespace,
+    so pronounce("living-room") is a no-op. `Host.spoken` does that normalisation first.
+    """
+    out = []
+    for word in text.split():
+        pieces = segment(word.lower()) if word.isalnum() else None
+        for piece in (pieces or [word]):
+            out.append(SAY_AS.get(piece.lower(), piece))
+    return " ".join(out)
+
+
 def speech_cmd(voice: str | None) -> list[str] | None:
     if shutil.which("say"):
         return ["say"] + (["-v", voice] if voice else [])
@@ -767,7 +862,11 @@ async def run(hosts: list[Host], args: argparse.Namespace) -> None:
             # a stale one describes a network that has already moved on — worse than
             # silence when you're stood at the panel acting on what you hear.
             if say and speaking and time.monotonic() - queued < STALE_SPEECH:
-                p = await asyncio.create_subprocess_exec(*say, text)
+                # Leading dashes are stripped, not passed: the text is host names off
+                # the network, and say(1) reading an argument as an option is `say -f`
+                # reading a file aloud. The separator regex in `spoken` happens to remove
+                # them already, which is too load-bearing a job for a cosmetic rule.
+                p = await asyncio.create_subprocess_exec(*say, text.lstrip("-") or "host")
                 await p.wait()          # serialised: never talks over itself
 
     async def coalescer() -> None:
