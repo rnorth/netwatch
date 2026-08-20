@@ -400,10 +400,17 @@ def discover(net: ipaddress.IPv4Network, use_mdns: bool = True,
 
 
 def load_config() -> dict:
+    """The config as a dict, or an empty one if it is unreadable or not an object.
+
+    The isinstance check is not paranoia about our own writer: a file holding a valid
+    JSON array or string parses without raising, and then every caller's cfg.get() dies
+    with AttributeError — netwatch refusing to start until you find and delete the file.
+    """
     try:
-        return json.loads(CONFIG.read_text())
+        cfg = json.loads(CONFIG.read_text())
     except Exception:
         return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def save_config(cfg: dict) -> None:
