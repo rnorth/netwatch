@@ -1,0 +1,25 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The floor is the script's own requires-python; the ceiling is the latest
+        # uv will fetch. uv installs the interpreter itself, so nothing here is pinned
+        # to whatever ubuntu-latest happens to ship.
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      # The PEP 723 header in test_netwatch.py resolves its own deps, so there is
+      # nothing to install here — the same `./test_netwatch.py` a contributor runs.
+      - run: ./test_netwatch.py -q

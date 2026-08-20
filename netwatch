@@ -217,14 +217,14 @@ def sweep(net: ipaddress.IPv4Network, timeout_ms: int = 400) -> set[str]:
     return found
 
 
-def arp_table() -> dict[str, str]:
-    """ip -> mac, from the local ARP cache."""
+def parse_arp_output(text: str) -> dict[str, str]:
+    """ip -> mac, from the text of `arp -an` (macOS) or `ip neigh` (Linux).
+
+    Split out from arp_table() so the octet-padding below has somewhere to be tested
+    without shelling out: macOS writes bare hex octets (1:2:3:4:5:6), so each one is
+    re-parsed and zero-padded rather than trusted to already be two digits.
+    """
     out: dict[str, str] = {}
-    cmd = ["arp", "-an"] if IS_MAC else ["ip", "neigh"]
-    try:
-        text = subprocess.run(cmd, capture_output=True, text=True).stdout
-    except FileNotFoundError:
-        return out
     for line in text.splitlines():
         ip = re.search(r"(\d+\.\d+\.\d+\.\d+)", line)
         mac = re.search(r"([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})", line)
@@ -232,6 +232,16 @@ def arp_table() -> dict[str, str]:
             parts = [f"{int(o, 16):02x}" for o in mac.group(1).split(":")]
             out[ip.group(1)] = ":".join(parts)
     return out
+
+
+def arp_table() -> dict[str, str]:
+    """ip -> mac, from the local ARP cache."""
+    cmd = ["arp", "-an"] if IS_MAC else ["ip", "neigh"]
+    try:
+        text = subprocess.run(cmd, capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return {}
+    return parse_arp_output(text)
 
 
 def reverse_names(ips: list[str], timeout: float = 1.5) -> dict[str, str]:
@@ -390,10 +400,17 @@ def discover(net: ipaddress.IPv4Network, use_mdns: bool = True,
 
 
 def load_config() -> dict:
+    """The config as a dict, or an empty one if it is unreadable or not an object.
+
+    The isinstance check is not paranoia about our own writer: a file holding a valid
+    JSON array or string parses without raising, and then every caller's cfg.get() dies
+    with AttributeError — netwatch refusing to start until you find and delete the file.
+    """
     try:
-        return json.loads(CONFIG.read_text())
+        cfg = json.loads(CONFIG.read_text())
     except Exception:
         return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def save_config(cfg: dict) -> None:
@@ -505,8 +522,19 @@ async def probe_fping(ips: list[str], timeout_ms: int) -> dict[str, float | None
         except asyncio.TimeoutError:
             pass                    # reaped by the OS; don't let cleanup stall us
         return None
+    return parse_fping_report(err.decode(), ips)
+
+
+def parse_fping_report(text: str, ips: list[str]) -> dict[str, float | None]:
+    """fping -q's stderr report as ip -> rtt ms, None for no reply.
+
+    Split out from probe_fping() so this parser has somewhere to be tested without a
+    live fping. Every requested ip starts out None: fping only writes a line for a host
+    it actually probed, and one that never got one must still read as "no reply" rather
+    than vanishing from the result.
+    """
     out: dict[str, float | None] = {ip: None for ip in ips}
-    for line in err.decode().splitlines():
+    for line in text.splitlines():
         m = re.match(r"\s*(\S+)\s*:.*?=\s*\d+/(\d+)/", line)
         if not m:
             continue
