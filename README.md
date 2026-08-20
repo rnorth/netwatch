@@ -232,9 +232,12 @@ On SIGTERM or SIGHUP the display unwinds properly and restores the terminal.
 ## Tests
 
 ```
-./test_netwatch.py            # uv resolves deps on first run
-uv run test_netwatch.py -v
+./test_netwatch.py                    # uv resolves deps on first run
+./test_netwatch.py -k segment         # arguments go straight to pytest
 ```
+
+The tests are a `uv` script like netwatch itself, so pytest and the runtime dependencies
+come from the header rather than anything you have to install.
 
 They cover the speech path, which is the part with an actual algorithm in it. The word
 list is what will keep changing, and a lexicon regression is silent — a name simply stops
